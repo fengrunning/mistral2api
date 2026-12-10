@@ -44,12 +44,14 @@ export function parseAccountImportPayload(body) {
       priorityValue !== null &&
       priorityValue !== '' &&
       Number.isFinite(Number(priorityValue));
+    const outboundIp = typeof item?.outboundIp === 'string' ? item.outboundIp.trim() : '';
     return {
       lineNo: index + 1,
       name: typeof item?.name === 'string' ? item.name.trim() : '',
       apiKey: typeof item?.apiKey === 'string' ? item.apiKey.trim() : '',
       studioApiKey: typeof item?.studioApiKey === 'string' ? item.studioApiKey.trim() : '',
       baseURL: typeof item?.baseURL === 'string' ? item.baseURL.trim() : '',
+      ...(outboundIp ? { outboundIp } : {}),
       enabled: typeof item?.enabled === 'boolean' ? item.enabled : undefined,
       priority: hasPriority ? Math.round(Number(priorityValue)) : undefined,
     };
@@ -141,7 +143,12 @@ function rangeToSinceMs(range) {
 /**
  * Dispatch all `/api/*` admin dashboard routes.
  */
-export async function handleAdminApi(req, res, url, { config, store, auth, pool, pkce, body, startedAt, adminCache }) {
+export async function handleAdminApi(
+  req,
+  res,
+  url,
+  { config, store, auth, pool, pkce, monitor, body, startedAt, adminCache },
+) {
   const pathname = url.pathname;
   const method = String(req.method ?? "GET").toUpperCase();
   const usageCacheTtlMs = Number.isFinite(Number(config?.usageCacheTtlMs)) ? Number(config.usageCacheTtlMs) : 15_000;
@@ -236,6 +243,7 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
         usage24h: usage24h.totals,
         usage7d: usage7d.totals,
         settings: store.getSettings(),
+        outboundIps: config.outboundIps || [],
         proxyAuth: {
           allowUnauthenticatedProxy: config.allowUnauthenticatedProxy,
           staticKeyCount: config.proxyApiKeys.length,
@@ -257,6 +265,7 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
         apiKey: body?.apiKey,
         studioApiKey: body?.studioApiKey,
         baseURL: body?.baseURL || store.getSettings().defaultBaseURL,
+        outboundIp: body?.outboundIp,
         enabled: body?.enabled !== false,
         priority: body?.priority ?? 100,
       });
@@ -279,6 +288,7 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
         apiKey: account.apiKey,
         studioApiKey: account.studioApiKey,
         baseURL: account.baseURL,
+        outboundIp: account.outboundIp || "",
         enabled: account.enabled,
         priority: account.priority,
       }));
@@ -335,6 +345,7 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
             apiKey: item.apiKey,
             studioApiKey: item.studioApiKey,
             baseURL: item.baseURL || defaultBaseURL,
+            outboundIp: item.outboundIp,
             enabled: item.enabled ?? enabled,
             priority: item.priority ?? priority,
           });
@@ -384,7 +395,9 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
 
     if (pathname === "/api/accounts/refresh-all-budgets" && method === "POST") {
       const results = await pool.refreshAllBudgets();
-      sendJson(res, 200, { ok: true, results, pool: pool.getPoolSummary() });
+      const skippedCount = results.filter((r) => r.skipped).length;
+      const refreshedCount = results.length - skippedCount;
+      sendJson(res, 200, { ok: true, refreshedCount, skippedCount, results, pool: pool.getPoolSummary() });
       return;
     }
 
@@ -429,6 +442,7 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
           modelEntry: resolveModelEntry(modelId, store.listStoredModels()),
           settings,
           bucket,
+          config,
         });
         if (result.ok) pool.recordAccountSuccess(accountId);
         sendJson(res, 200, result);
@@ -635,6 +649,36 @@ export async function handleAdminApi(req, res, url, { config, store, auth, pool,
         return;
       }
       sendJson(res, 200, { ok: true, ...store.getSessionCost(sessionId) });
+      return;
+    }
+
+    // --- Real-Time Performance Monitor (Primary-only, cached 3s, zero worker impact) ---
+    if (pathname === "/api/monitor" && method === "GET") {
+      if (!monitor) {
+        sendJson(res, 503, { error: "Performance monitor is not available." });
+        return;
+      }
+      const rawWin = url.searchParams.get("window") || "5m";
+      const windowKey = rawWin === "15m" || rawWin === "1h" ? rawWin : "5m";
+      const bypassCache = url.searchParams.get("refresh") === "1";
+      const cacheKey = `monitor:${windowKey}`;
+      let snapshot = !bypassCache && adminCache ? adminCache.get(cacheKey) : undefined;
+      if (!snapshot) {
+        snapshot = monitor.getSnapshot({ window: windowKey, pool, store, config });
+        adminCache?.set(cacheKey, snapshot, 3_000);
+      }
+      sendJson(res, 200, { ok: true, ...snapshot });
+      return;
+    }
+
+    if (pathname === "/api/monitor/probe" && method === "POST") {
+      if (!monitor) {
+        sendJson(res, 503, { error: "Performance monitor is not available." });
+        return;
+      }
+      const probe = await monitor.probeEgressIps({ store, pool, config });
+      adminCache?.invalidateAll();
+      sendJson(res, 200, { ok: true, ...probe });
       return;
     }
 

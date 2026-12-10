@@ -16,6 +16,8 @@ const state = {
   usageRecent: null,
   usageRecentPage: 1,
   usageRecentPageSize: 20,
+  monitorWindow: "5m",
+  monitor: null,
   keys: [],
   revealedKeyIds: new Set(),
   keysMeta: { staticKeyCount: 0, allowUnauthenticatedProxy: false },
@@ -26,11 +28,13 @@ const state = {
   accountTestGeneration: 0,
 };
 
-const AUTO_REFRESH_MS = Object.freeze({ accounts: 15_000, usage: 15_000, countdown: 1_000 });
-const autoRefreshTimers = { accounts: null, usage: null, countdown: null };
+const AUTO_REFRESH_MS = Object.freeze({ accounts: 15_000, usage: 15_000, monitor: 10_000, countdown: 1_000 });
+const autoRefreshTimers = { accounts: null, usage: null, monitor: null, countdown: null };
 let accountLoadPromise = null;
 let usageLoadInFlight = false;
 let usageLoadSequence = 0;
+let monitorLoadInFlight = false;
+let monitorLoadSequence = 0;
 
 /* --- Safe DOM & Formatting Helpers --------------------------------------- */
 
@@ -430,6 +434,11 @@ function startAutoRefresh() {
       void loadUsage({ silent: true, background: true });
     }
   }, AUTO_REFRESH_MS.usage);
+  autoRefreshTimers.monitor = window.setInterval(() => {
+    if (state.authenticated && state.activeTab === "monitor" && !document.hidden) {
+      void loadMonitor({ silent: true, background: true });
+    }
+  }, AUTO_REFRESH_MS.monitor);
   autoRefreshTimers.countdown = window.setInterval(() => {
     if (state.authenticated && state.activeTab === "accounts" && !document.hidden) {
       updateAccountCountdowns();
@@ -456,11 +465,13 @@ function updateAccountCountdowns() {
 function refreshActiveTab() {
   if (!state.authenticated || document.hidden) return;
   if (state.activeTab === "accounts") void loadOverviewAndAccounts({ silent: true });
+  if (state.activeTab === "monitor") void loadMonitor({ silent: true, background: true });
   if (state.activeTab === "usage") void loadUsage({ silent: true, background: true });
 }
 
 const PAGE_META = Object.freeze({
   accounts: { path: "/accounts", title: "账号池 · Mistral Vibe Gateway" },
+  monitor: { path: "/monitor", title: "性能监控 · Mistral Vibe Gateway" },
   models: { path: "/models", title: "模型目录 · Mistral Vibe Gateway" },
   usage: { path: "/usage", title: "用量与成本 · Mistral Vibe Gateway" },
   gateway: { path: "/gateway", title: "网关与设置 · Mistral Vibe Gateway" },
@@ -468,6 +479,7 @@ const PAGE_META = Object.freeze({
 
 function pageFromPath(pathname) {
   const norm = String(pathname || "/").replace(/\/+$/, "") || "/";
+  if (norm === "/monitor") return "monitor";
   if (norm === "/models") return "models";
   if (norm === "/usage") return "usage";
   if (norm === "/gateway") return "gateway";
@@ -499,6 +511,7 @@ function switchTab(tab, { historyMode = "push" } = {}) {
 
   if (page === "accounts") void loadOverviewAndAccounts();
   else if (!state.overview) void loadOverviewAndAccounts({ silent: true });
+  if (page === "monitor") void loadMonitor();
   if (page === "models") void loadModels();
   if (page === "usage") void loadUsage();
   if (page === "gateway") void loadGatewayTab();
@@ -545,18 +558,19 @@ function renderOverview() {
 
   $("app-version").textContent = `v${data.version}`;
   const counts = data.pool.counts;
+  const exhaustedCount = Number(counts.quotaExhausted ?? counts.exhausted) || 0;
   const chip = $("pool-health-chip");
   if (counts.total === 0) {
     chip.className = "chip chip-warn";
     chip.textContent = "未配置账号";
   } else if (counts.healthy > 0) {
     chip.className = "chip chip-success";
-    chip.textContent = `${counts.healthy}/${counts.enabled} 账号健康`;
+    chip.textContent = `${counts.healthy}/${counts.enabled} 账号可用`;
   } else {
     chip.className = "chip chip-danger";
     const parts = [];
     if (counts.coolingDown > 0) parts.push(`${counts.coolingDown} 冷却中`);
-    if (counts.quotaExhausted > 0) parts.push(`${counts.quotaExhausted} 额度耗尽`);
+    if (exhaustedCount > 0) parts.push(`${exhaustedCount} 额度耗尽`);
     chip.textContent = parts.join(" · ") || "暂无可用账号";
   }
 
@@ -590,7 +604,11 @@ function renderOverview() {
       { className: "stat-tile" },
       el("span", { className: "stat-label" }, "账号池状态"),
       el("span", { className: "stat-value" }, `${counts.healthy} / ${counts.total}`),
-      el("span", { className: "hint" }, `${counts.enabled} 已启用 · 当前并发 ${counts.inFlight || 0} · ${counts.coolingDown} 冷却中`),
+      el(
+        "span",
+        { className: "hint" },
+        `${counts.enabled} 已启用 · ${exhaustedCount} 已耗尽 · 并发 ${counts.inFlight || 0} · ${counts.coolingDown} 冷却中`,
+      ),
     ),
     el(
       "div",
@@ -631,9 +649,12 @@ function getFilteredAccounts() {
   const now = Date.now();
 
   return state.accounts.filter((acc) => {
-    const cooling = acc.effectiveCooldownUntil > now;
-    if (statusFilter === "vibe" && (!acc.enabled || cooling || acc.activeBucket !== "vibe")) return false;
-    if (statusFilter === "api" && (!acc.enabled || cooling || acc.activeBucket !== "api")) return false;
+    const snapshotExhausted = acc.enabled && Boolean(acc.snapshotExhausted);
+    const cooling = !snapshotExhausted && acc.effectiveCooldownUntil > now;
+    const exhausted = acc.enabled && (snapshotExhausted || (!cooling && acc.activeBucket === "exhausted"));
+    if (statusFilter === "vibe" && (!acc.enabled || cooling || exhausted || acc.activeBucket !== "vibe")) return false;
+    if (statusFilter === "api" && (!acc.enabled || cooling || exhausted || acc.activeBucket !== "api")) return false;
+    if (statusFilter === "exhausted" && !exhausted) return false;
     if (statusFilter === "cooling" && !cooling) return false;
     if (statusFilter === "disabled" && acc.enabled) return false;
 
@@ -642,7 +663,8 @@ function getFilteredAccounts() {
       String(acc.name || "").toLowerCase().includes(query) ||
       String(acc.apiKeyHint || "").toLowerCase().includes(query) ||
       String(acc.studioKeyHint || "").toLowerCase().includes(query) ||
-      String(acc.plan || "").toLowerCase().includes(query)
+      String(acc.plan || "").toLowerCase().includes(query) ||
+      String(acc.outboundIp || "").toLowerCase().includes(query)
     );
   });
 }
@@ -706,8 +728,10 @@ function renderAccounts() {
   const now = Date.now();
 
   for (const acc of pageItems) {
-    const cooling = acc.effectiveCooldownUntil > now;
-    const bucketCooling = (acc.vibeCooldownUntil || 0) > now || (acc.apiCooldownUntil || 0) > now;
+    const snapshotExhausted = acc.enabled && Boolean(acc.snapshotExhausted);
+    const cooling = !snapshotExhausted && acc.effectiveCooldownUntil > now;
+    const bucketCooling = !snapshotExhausted && ((acc.vibeCooldownUntil || 0) > now || (acc.apiCooldownUntil || 0) > now);
+    const exhausted = acc.enabled && (snapshotExhausted || (!cooling && acc.activeBucket === "exhausted"));
     const statusChip = !acc.enabled
       ? el("span", { className: "chip chip-neutral" }, "已停用")
       : cooling
@@ -723,24 +747,22 @@ function renderAccounts() {
             },
             `冷却中 · ${formatCountdown(acc.effectiveCooldownUntil)}`,
           )
-        : acc.activeBucket === "exhausted"
+        : exhausted
           ? el(
               "span",
               { className: "chip chip-danger", title: "Vibe Code 与 Studio/API 额度均已耗尽，不再参与调度" },
-              "额度耗尽",
+              mode === "vibe_only" ? "Vibe 已耗尽" : mode === "api_only" ? "Studio 已耗尽" : "额度已耗尽",
             )
-          : el("span", { className: "chip chip-success" }, "健康");
+          : el("span", { className: "chip chip-success" }, "可用");
 
     const bucketChip =
-      !acc.enabled || cooling
+      !acc.enabled || cooling || exhausted
         ? null
         : acc.activeBucket === "api" && mode === "vibe_then_api"
           ? el("span", { className: "chip chip-warn" }, "Studio/API")
           : acc.activeBucket === "vibe"
             ? el("span", { className: "chip chip-neutral" }, "Vibe Code")
-            : acc.activeBucket === "api"
-              ? el("span", { className: "chip chip-neutral" }, "Studio/API")
-              : el("span", { className: "chip chip-danger" }, "双额度已满");
+            : el("span", { className: "chip chip-neutral" }, "Studio/API");
 
     const inFlight = Number(acc.inFlight) || 0;
     const busy = softCap > 0 && inFlight >= softCap;
@@ -803,6 +825,7 @@ function renderAccounts() {
             { className: "account-submeta" },
             el("span", { className: "mono" }, `Key: ${acc.apiKeyHint || "—"}`),
             acc.hasStudioKey ? el("span", { className: "mono" }, `Studio: ${acc.studioKeyHint}`) : null,
+            acc.outboundIp ? el("span", { className: "mono", title: `固定出口 IP: ${acc.outboundIp}` }, `IP: ${acc.outboundIp}`) : null,
             el("span", null, `P${acc.priority}`),
             el("span", null, acc.servedModels.length > 0 ? `${acc.servedModels.length} 模型` : "未同步"),
           ),
@@ -996,6 +1019,15 @@ function openAccountDialog(existing = null) {
   $("acc-studioKey").placeholder = isEdit && existing.hasStudioKey ? "已配置（输入新值覆盖，留空不变）" : "可选：用于额度与模型查询";
   $("acc-baseURL").value = isEdit ? existing.baseURL : state.settings?.defaultBaseURL || "https://api.mistral.ai/v1";
   $("acc-priority").value = String(isEdit ? existing.priority : 100);
+  const ipPool = Array.isArray(state.overview?.outboundIps) ? state.overview.outboundIps : [];
+  const ipList = $("acc-outboundIp-list");
+  clearNode(ipList);
+  for (const ip of ipPool) ipList.append(el("option", { value: ip }));
+  $("acc-outboundIp").value = isEdit ? existing.outboundIp || "" : "";
+  $("acc-outboundIp-hint").textContent =
+    ipPool.length > 0
+      ? `已配置出口 IP 池：${ipPool.join("、")}。留空则自动均衡固定分配，绑定后该账号不会跨 IP 漂移。`
+      : "未配置 OUTBOUND_IPS 时留空即可；若宿主机有多个出口 IP，也可手动填写指定 IP。";
   $("acc-form-error").textContent = "";
   dlg.showModal();
 }
@@ -1089,8 +1121,12 @@ async function handleAccountFormSubmit(e) {
   };
   const apiKey = $("acc-apiKey").value.trim();
   const studioApiKey = $("acc-studioKey").value.trim();
+  const outboundIp = $("acc-outboundIp").value.trim();
   if (apiKey) payload.apiKey = apiKey;
   if (studioApiKey) payload.studioApiKey = studioApiKey;
+  if (outboundIp || !id || (state.overview?.outboundIps || []).length === 0) {
+    payload.outboundIp = outboundIp;
+  }
 
   const btn = $("acc-submit-btn");
   btn.disabled = true;
@@ -1191,6 +1227,509 @@ async function runPkceSignIn() {
     showBanner(err.message, "error");
   } finally {
     startBtn.disabled = false;
+  }
+}
+
+/* --- Rendering: Performance Monitor Tab ---------------------------------- */
+
+function formatLatencyMs(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return "—";
+  if (n >= 10_000) return `${(n / 1000).toFixed(1)}s`;
+  if (n >= 1_000) return `${(n / 1000).toFixed(2)}s`;
+  return `${Math.round(n)}ms`;
+}
+
+function formatShortClock(ms) {
+  if (!ms || !Number.isFinite(ms)) return "—";
+  return new Date(ms).toLocaleTimeString("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
+function latencyClass(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n >= 10_000) return "monitor-latency-hot";
+  if (n >= 5_000) return "monitor-latency-warn";
+  if (n < 3_000) return "monitor-latency-ok";
+  return "";
+}
+
+function svgEl(tag, attrs = null, text = "") {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v !== undefined && v !== null) node.setAttribute(k, String(v));
+    }
+  }
+  if (text) node.textContent = text;
+  return node;
+}
+
+function buildMonitorGauge(label, valueText, percent, tone = "") {
+  const pct = Math.max(0, Math.min(100, Number.isFinite(percent) ? percent : 0));
+  return el(
+    "div",
+    { className: "monitor-gauge" },
+    el(
+      "div",
+      { className: "monitor-gauge-head" },
+      el("span", { className: "monitor-gauge-label" }, label),
+      el("span", { className: "monitor-gauge-val" }, valueText),
+    ),
+    el("progress", {
+      className: `monitor-progress${tone ? ` tone-${tone}` : ""}`,
+      max: "100",
+      value: String(Math.round(pct)),
+      "aria-label": `${label}: ${valueText}`,
+    }),
+  );
+}
+
+function renderMonitorTimeline(timeline = []) {
+  const wrap = $("monitor-timeline-wrap");
+  if (!wrap) return;
+  clearNode(wrap);
+
+  const hasData = timeline.some((p) => p.ttftP50 > 0 || p.ttftP90 > 0 || p.requests > 0);
+  if (!hasData) {
+    wrap.append(el("span", { className: "hint" }, "当前时间窗口内暂无流式首字趋势样本。"));
+    return;
+  }
+
+  const width = 720;
+  const height = 210;
+  const padL = 44;
+  const padR = 14;
+  const padT = 14;
+  const padB = 28;
+  const plotW = width - padL - padR;
+  const plotH = height - padT - padB;
+
+  let maxVal = 3_000;
+  for (const pt of timeline) {
+    maxVal = Math.max(maxVal, pt.ttftP90 || 0, pt.ttftP50 || 0, pt.kongP50 || 0);
+  }
+  // Round ceiling up to a clean second multiple
+  const ceilSec = Math.max(3, Math.ceil((maxVal / 1000) * 1.15));
+  const yMaxMs = ceilSec * 1000;
+
+  const svg = svgEl("svg", {
+    class: "monitor-chart-svg",
+    viewBox: `0 0 ${width} ${height}`,
+    role: "img",
+    "aria-label": "近时首字 P50、P90 与 Mistral 官方 Kong 耗时柱状趋势图",
+  });
+
+  // Horizontal grid lines (0%, 50%, 100%)
+  for (const frac of [0, 0.5, 1]) {
+    const y = padT + plotH * (1 - frac);
+    const labelSec = Math.round(ceilSec * frac * 10) / 10;
+    svg.appendChild(
+      svgEl("line", {
+        x1: padL,
+        y1: y.toFixed(1),
+        x2: width - padR,
+        y2: y.toFixed(1),
+        class: "monitor-grid-line",
+      }),
+    );
+    svg.appendChild(
+      svgEl(
+        "text",
+        {
+          x: padL - 6,
+          y: (y + 3).toFixed(1),
+          "text-anchor": "end",
+          class: "monitor-axis-label",
+        },
+        `${labelSec}s`,
+      ),
+    );
+  }
+
+  const n = timeline.length;
+  const slotW = plotW / Math.max(1, n);
+  const barW = Math.max(6, Math.min(26, slotW * 0.62));
+  const labelStep = n > 12 ? 3 : n > 7 ? 2 : 1;
+
+  for (let i = 0; i < n; i += 1) {
+    const pt = timeline[i];
+    const cx = padL + slotW * (i + 0.5);
+    const x = cx - barW / 2;
+
+    const toH = (ms) => (ms > 0 ? Math.max(2, (Math.min(ms, yMaxMs) / yMaxMs) * plotH) : 0);
+    const hP90 = toH(pt.ttftP90);
+    const hP50 = toH(pt.ttftP50);
+    const hKong = toH(pt.kongP50);
+
+    const g = svgEl("g");
+    const tip = `${formatShortClock(pt.bucketStart)} · ${pt.requests} 请求${pt.errors > 0 ? ` · ${pt.errors} 报错` : ""}\n首字 P50: ${formatLatencyMs(pt.ttftP50)} / P90: ${formatLatencyMs(pt.ttftP90)}\n官方 Kong P50: ${formatLatencyMs(pt.kongP50)}${pt.hedged > 0 ? `\n6s 对冲救回: ${pt.hedged}` : ""}`;
+    g.appendChild(svgEl("title", null, tip));
+
+    if (hP90 > 0) {
+      g.appendChild(
+        svgEl("rect", {
+          x: x.toFixed(1),
+          y: (padT + plotH - hP90).toFixed(1),
+          width: barW.toFixed(1),
+          height: hP90.toFixed(1),
+          rx: 3,
+          class: "monitor-bar-p90",
+        }),
+      );
+    }
+    if (hP50 > 0) {
+      g.appendChild(
+        svgEl("rect", {
+          x: (x + barW * 0.14).toFixed(1),
+          y: (padT + plotH - hP50).toFixed(1),
+          width: Math.max(4, barW * 0.72).toFixed(1),
+          height: hP50.toFixed(1),
+          rx: 2,
+          class: "monitor-bar-p50",
+        }),
+      );
+    }
+    if (hKong > 0) {
+      g.appendChild(
+        svgEl("rect", {
+          x: (x + barW * 0.34).toFixed(1),
+          y: (padT + plotH - hKong).toFixed(1),
+          width: Math.max(3, barW * 0.32).toFixed(1),
+          height: hKong.toFixed(1),
+          rx: 1.5,
+          class: "monitor-bar-kong",
+        }),
+      );
+    }
+    if (pt.errors > 0) {
+      g.appendChild(
+        svgEl("circle", {
+          cx: cx.toFixed(1),
+          cy: (padT + 5).toFixed(1),
+          r: 3,
+          class: "monitor-bar-err",
+        }),
+      );
+    }
+    svg.appendChild(g);
+
+    if (i % labelStep === 0 || i === n - 1) {
+      svg.appendChild(
+        svgEl(
+          "text",
+          {
+            x: cx.toFixed(1),
+            y: height - 8,
+            "text-anchor": "middle",
+            class: "monitor-axis-label",
+          },
+          formatShortClock(pt.bucketStart),
+        ),
+      );
+    }
+  }
+
+  wrap.appendChild(svg);
+}
+
+function renderMonitorProbe(probe) {
+  const panel = $("monitor-probe-panel");
+  const grid = $("monitor-probe-grid");
+  const meta = $("monitor-probe-meta");
+  if (!panel || !grid) return;
+
+  if (!probe || !Array.isArray(probe.results) || probe.results.length === 0) {
+    panel.hidden = true;
+    return;
+  }
+  panel.hidden = false;
+  meta.textContent = `最近探测时间：${formatDateTime(probe.probedAt)}（GET /v1/models，不消耗 Token，不占用号池并发${probe.cached ? " · 10 秒防抖复用" : ""}）`;
+  clearNode(grid);
+
+  for (const r of probe.results) {
+    const toneChip = r.ok
+      ? r.totalMs >= 1_500
+        ? el("span", { className: "chip chip-warn" }, `偏慢 ${formatLatencyMs(r.totalMs)}`)
+        : el("span", { className: "chip chip-success" }, `正常 ${formatLatencyMs(r.totalMs)}`)
+      : el("span", { className: "chip chip-danger" }, r.error || "探测失败");
+
+    grid.append(
+      el(
+        "div",
+        { className: "monitor-probe-tile" },
+        el(
+          "div",
+          { className: "monitor-probe-head" },
+          el("strong", { className: "mono" }, r.outboundIp),
+          toneChip,
+        ),
+        el(
+          "div",
+          { className: "monitor-probe-nums" },
+          el("span", null, `总往返 ${formatLatencyMs(r.totalMs)}`),
+          el("span", null, `官方 Kong ${r.upstreamKongMs >= 0 ? formatLatencyMs(r.upstreamKongMs) : "—"}`),
+          el("span", null, `本机网络 ${r.netRttMs >= 0 ? formatLatencyMs(r.netRttMs) : "—"}`),
+        ),
+        el("span", { className: "hint" }, `测试账号：${r.accountName}`),
+      ),
+    );
+  }
+}
+
+function renderMonitor() {
+  const data = state.monitor;
+  if (!data) return;
+
+  const d = data.diagnosis || {};
+  const s = data.summary || {};
+  const p = data.poolHealth || {};
+  const w = data.workerHealth || {};
+  const sev = d.severity || "neutral";
+
+  // 1. Verdict banner
+  const card = $("monitor-verdict-card");
+  card.className = `card monitor-verdict monitor-verdict-${sev}`;
+  const badge = $("monitor-verdict-badge");
+  badge.className = `chip chip-${sev === "info" ? "warn" : sev}`;
+  badge.textContent = d.ownerLabel || "分析中";
+  $("monitor-verdict-headline").textContent = d.headline || "—";
+  $("monitor-verdict-summary").textContent = d.summary || "";
+  $("monitor-updated-at").textContent = `更新于 ${formatDateTime(data.generatedAt)}`;
+
+  const gauges = $("monitor-verdict-gauges");
+  clearNode(gauges);
+  const prep = s.gatewayPrepMs || {};
+  const prepP50 = prep.count > 0 ? prep.p50 : 0;
+  const prepP90 = prep.count > 0 ? prep.p90 : 0;
+  const workerAvgLag = w.workersReporting > 0 ? w.avgP99Ms || 0 : 0;
+  const workerMaxLag = w.workersReporting > 0 ? w.maxP99Ms || 0 : 0;
+  const gwWorst = Math.max(prepP90, workerAvgLag);
+  const gwPct = gwWorst > 0 ? Math.min(100, (gwWorst / 250) * 100) : 0;
+  const gwTone =
+    prepP90 >= 300 || workerAvgLag >= 150 || workerMaxLag >= 250
+      ? "danger"
+      : prepP90 >= 120 || workerAvgLag >= 80 || workerMaxLag >= 150
+        ? "warn"
+        : "";
+  const gwVal =
+    prep.count > 0 || w.workersReporting > 0
+      ? [
+          prep.count > 0 ? `处理 ${formatLatencyMs(prepP50)}` : "",
+          w.workersReporting > 0 ? `延迟 ${workerAvgLag}ms` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : "等待实时样本";
+
+  const utilPct = p.softCapacity > 0 ? Math.min(100, (p.inFlight / p.softCapacity) * 100) : 0;
+  const rlCount = Number(s.rateLimitErrors) || 0;
+  const poolTone =
+    d.code === "pool_bottleneck" || d.code === "pool_empty" || rlCount > 0 ? "danger" : utilPct >= 80 ? "warn" : "";
+  const poolVal =
+    p.softCapacity > 0
+      ? `并发 ${p.inFlight}/${p.softCapacity} · 429: ${rlCount}`
+      : `并发 ${p.inFlight} · 429: ${rlCount}`;
+
+  const netP50 = s.netRttMs?.count > 0 ? s.netRttMs.p50 : 0;
+  const netPct = netP50 > 0 ? Math.min(100, (netP50 / 2_000) * 100) : 0;
+  const netTone = netP50 >= 1_500 ? "danger" : netP50 >= 600 ? "warn" : "";
+  const kongShare =
+    s.upstreamKongMs?.count > 0 && s.ttft?.p50 > 0
+      ? Math.min(100, (s.upstreamKongMs.p50 / s.ttft.p50) * 100)
+      : 0;
+  const kongTone = (s.upstreamKongMs?.p50 || 0) >= 4_000 ? "danger" : (s.upstreamKongMs?.p50 || 0) >= 2_500 ? "warn" : "accent";
+
+  gauges.append(
+    buildMonitorGauge("我们网关程序", gwVal, gwPct, gwTone),
+    buildMonitorGauge(
+      "我们出口网络",
+      s.netRttMs?.count > 0 ? formatLatencyMs(netP50) : "等待实时样本",
+      netPct,
+      netTone,
+    ),
+    buildMonitorGauge("我们号池状态", poolVal, utilPct, poolTone),
+    buildMonitorGauge(
+      "Mistral 官方耗时",
+      s.upstreamKongMs?.count > 0
+        ? `${formatLatencyMs(s.upstreamKongMs.p50)} (占首字 ${kongShare.toFixed(0)}%)`
+        : "等待实时样本",
+      kongShare,
+      kongTone,
+    ),
+  );
+
+  const reasonList = $("monitor-verdict-reasons");
+  clearNode(reasonList);
+  for (const text of d.reasons || []) {
+    reasonList.append(el("li", null, text));
+  }
+
+  // 2. Probe results if present
+  renderMonitorProbe(data.lastProbe);
+
+  // 3. 4 Core KPI Cards (clear, zero jargon)
+  const stats = $("monitor-stats");
+  clearNode(stats);
+  const ttft = s.ttft || {};
+  const kong = s.upstreamKongMs || {};
+  const envoy = s.upstreamEnvoyMs || {};
+  const net = s.netRttMs || {};
+  const overhead = s.failoverOverheadMs || {};
+  const under6sPct = ((Number(s.under6sRate) || 0) * 100).toFixed(1);
+  const hedgeTotalRate =
+    typeof s.hedgeTotalRate === "number"
+      ? s.hedgeTotalRate
+      : s.totalRequests > 0
+        ? (Number(s.hedgedCount) || 0) / s.totalRequests
+        : 0;
+  const hedgeTotalPct = (hedgeTotalRate * 100).toFixed(1);
+
+  stats.append(
+    el(
+      "div",
+      { className: "stat-tile" },
+      el("span", { className: "stat-label" }, "整体首字速度 (P50)"),
+      el("span", { className: `stat-value ${latencyClass(ttft.p50)}` }, formatLatencyMs(ttft.p50)),
+      el(
+        "span",
+        { className: "hint" },
+        `P90 ${formatLatencyMs(ttft.p90)} · 6 秒内 ${s.streamOk > 0 ? `${under6sPct}%` : "—"} · >30s 共 ${data.buckets?.gt30s || 0} 条`,
+      ),
+    ),
+    el(
+      "div",
+      { className: "stat-tile" },
+      el("span", { className: "stat-label" }, "官方耗时 vs 我们网络"),
+      el(
+        "span",
+        { className: "stat-value" },
+        `${kong.count > 0 ? formatLatencyMs(kong.p50) : "—"} / ${net.count > 0 ? formatLatencyMs(net.p50) : "—"}`,
+      ),
+      el(
+        "span",
+        { className: "hint" },
+        `官方推理 ${envoy.count > 0 ? formatLatencyMs(envoy.p50) : "—"} · 本地处理 ${prep.count > 0 ? formatLatencyMs(prep.p50) : "—"} · 切号等待 P90 ${formatLatencyMs(overhead.p90)}`,
+      ),
+    ),
+    el(
+      "div",
+      { className: "stat-tile" },
+      el("span", { className: "stat-label" }, "我们号池承载"),
+      el("span", { className: "stat-value" }, `${p.inFlight || 0} / ${p.softCapacity || "∞"}`),
+      el(
+        "span",
+        { className: "hint" },
+        `${p.healthy || 0} 号可用 · ${p.coolingDown || 0} 冷却 · 账号429 ${rlCount} · 6s 对冲救回 ${s.hedgedCount || 0} 次 (${hedgeTotalPct}%)`,
+      ),
+    ),
+    el(
+      "div",
+      { className: "stat-tile" },
+      el("span", { className: "stat-label" }, "请求成功率 / 吞吐"),
+      el("span", { className: "stat-value" }, formatPercent(s.successRate)),
+      el(
+        "span",
+        { className: "hint" },
+        `${s.rpm || 0} 次/分 · 报错 ${s.realErrors || 0} · 均 ${formatTokens(s.avgPromptTokens)} Tok · 缓存 ${formatPercent(s.cacheHitRate)}`,
+      ),
+    ),
+  );
+
+  // 4. Timeline chart
+  renderMonitorTimeline(data.timeline || []);
+
+  // 5. TTFT Buckets & Context tier cards (responsive grid, zero table clutter)
+  const bucketsEl = $("monitor-buckets");
+  clearNode(bucketsEl);
+  const b = data.buckets || {};
+  const totalStreams = Math.max(1, s.streamOk || 0);
+  const bucketRows = [
+    { label: "< 3s 极快", count: b.lt3s || 0, tone: "" },
+    { label: "3~6s 正常", count: b.s3_6 || 0, tone: "" },
+    { label: "6~10s 偏慢", count: b.s6_10 || 0, tone: "accent" },
+    { label: "10~15s 较慢", count: b.s10_15 || 0, tone: "warn" },
+    { label: "15~30s 很慢", count: b.s15_30 || 0, tone: "warn" },
+    { label: "> 30s 卡顿", count: b.gt30s || 0, tone: "danger" },
+  ];
+  for (const row of bucketRows) {
+    const pct = s.streamOk > 0 ? (row.count / totalStreams) * 100 : 0;
+    bucketsEl.append(
+      el(
+        "div",
+        { className: "monitor-bucket-row" },
+        el("span", { className: "monitor-bucket-label" }, row.label),
+        el("progress", {
+          className: `monitor-progress${row.tone ? ` tone-${row.tone}` : ""}`,
+          max: "100",
+          value: String(Math.round(pct)),
+          "aria-label": `${row.label}: ${row.count} 条 (${pct.toFixed(1)}%)`,
+        }),
+        el("span", { className: "monitor-bucket-count" }, `${row.count} (${pct.toFixed(1)}%)`),
+      ),
+    );
+  }
+
+  const tiersGrid = $("monitor-tiers-grid");
+  clearNode(tiersGrid);
+  const tiers = [
+    { name: "常规 (<50K)", stat: data.contextTiers?.small },
+    { name: "中长 (50~200K)", stat: data.contextTiers?.medium },
+    { name: "超长 (>200K)", stat: data.contextTiers?.large },
+  ];
+  for (const item of tiers) {
+    const st = item.stat || {};
+    tiersGrid.append(
+      el(
+        "div",
+        { className: "monitor-tier-card" },
+        el("span", { className: "monitor-tier-title" }, item.name),
+        el("span", { className: `monitor-tier-p50 ${latencyClass(st.p50)}` }, formatLatencyMs(st.p50)),
+        el("span", { className: "monitor-tier-meta" }, `P90 ${formatLatencyMs(st.p90)} · ${st.count || 0} 条`),
+      ),
+    );
+  }
+}
+
+async function loadMonitor({ silent = false, forceRefresh = false, background = false } = {}) {
+  if (background && monitorLoadInFlight) return;
+  monitorLoadInFlight = true;
+  const seq = ++monitorLoadSequence;
+  const refreshSuffix = forceRefresh ? "&refresh=1" : "";
+  try {
+    const res = await api(`/api/monitor?window=${encodeURIComponent(state.monitorWindow)}${refreshSuffix}`);
+    if (seq !== monitorLoadSequence) return;
+    state.monitor = res;
+    renderMonitor();
+  } catch (err) {
+    if (!silent) showBanner(err.message, "error");
+  } finally {
+    monitorLoadInFlight = false;
+  }
+}
+
+async function runMonitorProbe() {
+  const btn = $("btn-monitor-probe");
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = "探测中…";
+  try {
+    const res = await api("/api/monitor/probe", { method: "POST" });
+    if (state.monitor) {
+      state.monitor.lastProbe = { probedAt: res.probedAt, results: res.results, cached: res.cached };
+    }
+    renderMonitorProbe(res);
+    const okCount = (res.results || []).filter((r) => r.ok).length;
+    showBanner(`已完成 ${res.results?.length || 0} 条出口探测（${okCount} 条正常，0 Token 消耗）。`);
+  } catch (err) {
+    showBanner(err.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "探测官方延迟";
   }
 }
 
@@ -1994,9 +2533,19 @@ function wireEvents() {
   $("btn-refresh-budgets").addEventListener("click", async (e) => {
     e.target.disabled = true;
     try {
-      await api("/api/accounts/refresh-all-budgets", { method: "POST" });
+      const res = await api("/api/accounts/refresh-all-budgets", { method: "POST" });
       await loadOverviewAndAccounts();
-      showBanner("已刷新普通账号及已到 6 小时探测时间的耗尽账号。");
+      const refreshed = Number(res?.refreshedCount);
+      const skipped = Number(res?.skippedCount);
+      if (Number.isFinite(refreshed) && Number.isFinite(skipped) && skipped > 0) {
+        showBanner(
+          refreshed > 0
+            ? `已刷新 ${refreshed} 个可用/到期探测账号，跳过 ${skipped} 个未到 6 小时探测期的耗尽账号。`
+            : `全部 ${skipped} 个耗尽账号均未到 6 小时探测期，已跳过刷新。`,
+        );
+      } else {
+        showBanner("已刷新普通账号及已到 6 小时探测时间的耗尽账号。");
+      }
     } catch (err) {
       showBanner(err.message, "error");
     } finally {
@@ -2114,6 +2663,19 @@ function wireEvents() {
     state.usageRecentPage = 1;
     void loadUsage();
   });
+
+  // Performance Monitor tab
+  for (const btn of document.querySelectorAll("[data-monitor-window]")) {
+    btn.addEventListener("click", () => {
+      state.monitorWindow = btn.dataset.monitorWindow || "5m";
+      for (const b of document.querySelectorAll("[data-monitor-window]")) {
+        b.setAttribute("aria-pressed", String(b === btn));
+      }
+      void loadMonitor();
+    });
+  }
+  $("btn-refresh-monitor").addEventListener("click", () => void loadMonitor({ forceRefresh: true }));
+  $("btn-monitor-probe").addEventListener("click", () => void runMonitorProbe());
 
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) refreshActiveTab();

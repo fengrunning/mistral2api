@@ -1,5 +1,6 @@
 import cluster from "node:cluster";
 import { randomBytes } from "node:crypto";
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import { AdminResponseCache } from "./admin-api.js";
 import { createGatewayApp } from "./app.js";
 import { AuthManager } from "./auth.js";
@@ -7,12 +8,14 @@ import { APP_NAME, APP_VERSION } from "./config.js";
 import { GatewayStore, normalizeQueuedRequest, sha256Hex } from "./db.js";
 import { PkceManager } from "./pkce.js";
 import { AccountPool } from "./pool.js";
+import { PerformanceMonitor } from "./telemetry.js";
 
 const WORKER_METRICS_FLUSH_MS = 500;
 const WORKER_METRICS_THRESHOLD = 128;
-const INFLIGHT_SYNC_MS = 200;
+const INFLIGHT_SYNC_MS = 50;
 const PIN_BATCH_MS = 100;
 const BUDGET_REFRESH_DEBOUNCE_MS = 10_000;
+const BUDGET_SNAPSHOT_DEBOUNCE_MS = 300;
 const SHUTDOWN_TIMEOUT_MS = 15_000;
 
 function safeIpcSend(target, msg) {
@@ -60,6 +63,7 @@ export class WorkerMirrorStore {
     this.disabledModelIds = new Set();
 
     this.pendingRequests = [];
+    this.pendingPerfSamples = [];
     this.dirtyLastUsedAccounts = new Map();
     this.dirtyLastUsedProxyKeys = new Map();
 
@@ -220,9 +224,15 @@ export class WorkerMirrorStore {
     }
   }
 
+  recordPerfSample(sample) {
+    if (!sample || typeof sample !== "object") return;
+    this.pendingPerfSamples.push(sample);
+  }
+
   drainMetricsBatch() {
     if (
       this.pendingRequests.length === 0 &&
+      this.pendingPerfSamples.length === 0 &&
       this.dirtyLastUsedAccounts.size === 0 &&
       this.dirtyLastUsedProxyKeys.size === 0
     ) {
@@ -230,10 +240,12 @@ export class WorkerMirrorStore {
     }
     const batch = {
       requests: this.pendingRequests,
+      perfSamples: this.pendingPerfSamples,
       touchedAccounts: [...this.dirtyLastUsedAccounts.entries()],
       touchedProxyKeys: [...this.dirtyLastUsedProxyKeys.entries()],
     };
     this.pendingRequests = [];
+    this.pendingPerfSamples = [];
     this.dirtyLastUsedAccounts = new Map();
     this.dirtyLastUsedProxyKeys = new Map();
     return batch;
@@ -261,6 +273,7 @@ export async function runClusterPrimary(config, options = {}) {
   let shuttingDown = false;
   let suppressSnapshotBroadcast = false;
   let snapshotScheduled = false;
+  let budgetSnapshotTimer = null;
   let inFlightDirty = false;
   const pendingPinBroadcasts = new Map(); // sessionId -> { accountId, expiresAt, sourceWorkerId }
 
@@ -272,20 +285,42 @@ export async function runClusterPrimary(config, options = {}) {
   };
 
   let store;
-  const scheduleSnapshotBroadcast = () => {
-    if (snapshotScheduled || shuttingDown) return;
+  const flushSnapshotBroadcast = () => {
+    if (budgetSnapshotTimer !== null) {
+      clearTimeout(budgetSnapshotTimer);
+      budgetSnapshotTimer = null;
+    }
+    if (shuttingDown || !store) return;
+    broadcastToWorkers({ type: "snapshot", snapshot: store.exportSnapshot() });
+  };
+
+  const scheduleSnapshotBroadcast = (reason = "state") => {
+    if (shuttingDown) return;
+    if (reason === "budget") {
+      if (snapshotScheduled || budgetSnapshotTimer !== null) return;
+      budgetSnapshotTimer = setTimeout(() => {
+        budgetSnapshotTimer = null;
+        flushSnapshotBroadcast();
+      }, BUDGET_SNAPSHOT_DEBOUNCE_MS);
+      if (typeof budgetSnapshotTimer.unref === "function") budgetSnapshotTimer.unref();
+      return;
+    }
+    if (budgetSnapshotTimer !== null) {
+      clearTimeout(budgetSnapshotTimer);
+      budgetSnapshotTimer = null;
+    }
+    if (snapshotScheduled) return;
     snapshotScheduled = true;
     queueMicrotask(() => {
       snapshotScheduled = false;
-      if (shuttingDown || !store) return;
-      broadcastToWorkers({ type: "snapshot", snapshot: store.exportSnapshot() });
+      flushSnapshotBroadcast();
     });
   };
 
   store = new GatewayStore(config, {
     onStateChange(reason) {
       if (reason === "cooldown" && suppressSnapshotBroadcast) return;
-      scheduleSnapshotBroadcast();
+      scheduleSnapshotBroadcast(reason);
     },
   });
 
@@ -301,12 +336,15 @@ export async function runClusterPrimary(config, options = {}) {
     },
   });
   const pkce = new PkceManager(store, pool, { consoleBase: options.pkceConsoleBase });
+  const monitor = new PerformanceMonitor();
+  monitor.seedFromStore(store);
 
   const adminApp = createGatewayApp(config, {
     store,
     auth,
     pool,
     pkce,
+    monitor,
     adminCache,
     startedAt,
     adminOnly: true,
@@ -388,6 +426,12 @@ export async function runClusterPrimary(config, options = {}) {
         if (Array.isArray(msg.requests) && msg.requests.length > 0) {
           store.recordRequestBatch(msg.requests);
         }
+        if (Array.isArray(msg.perfSamples) && msg.perfSamples.length > 0) {
+          monitor.recordBatch(msg.perfSamples);
+        }
+        if (msg.workerHealth && typeof msg.workerHealth === "object") {
+          monitor.recordWorkerHealth(worker.id, msg.workerHealth);
+        }
         if (Array.isArray(msg.touchedAccounts)) {
           for (const [accId, ts] of msg.touchedAccounts) {
             store.touchAccountUsed(accId, ts);
@@ -454,6 +498,56 @@ export async function runClusterPrimary(config, options = {}) {
         return;
       }
 
+      if (msg.type === "model_block") {
+        pool.applyRemoteModelBlock(msg.accountId, msg.modelId, msg.until);
+        broadcastToWorkers(
+          { type: "model_block", accountId: msg.accountId, modelId: msg.modelId, until: msg.until },
+          worker.id,
+        );
+        return;
+      }
+
+      if (msg.type === "transient_failure") {
+        let cooldownUntil = 0;
+        suppressSnapshotBroadcast = true;
+        try {
+          cooldownUntil = pool.applyRemoteTransientFailure(msg.accountId, {
+            reason: msg.reason,
+            detail: msg.detail,
+            at: msg.at,
+            triggerCooldown: true,
+          });
+        } finally {
+          suppressSnapshotBroadcast = false;
+        }
+        broadcastToWorkers(
+          {
+            type: "transient_failure",
+            accountId: msg.accountId,
+            reason: msg.reason,
+            detail: msg.detail,
+            at: msg.at,
+          },
+          worker.id,
+        );
+        if (cooldownUntil > Date.now()) {
+          broadcastToWorkers({
+            type: "cooldown",
+            accountId: msg.accountId,
+            until: cooldownUntil,
+            reason: msg.reason,
+            lastError: msg.detail,
+          });
+        }
+        return;
+      }
+
+      if (msg.type === "clear_transient_streak") {
+        pool.applyRemoteClearTransientStreak(msg.accountId);
+        broadcastToWorkers({ type: "clear_transient_streak", accountId: msg.accountId }, worker.id);
+        return;
+      }
+
       if (msg.type === "rate_limits") {
         pool.applyRemoteRateLimits(msg.accountId, msg.limits);
         broadcastToWorkers(
@@ -478,7 +572,7 @@ export async function runClusterPrimary(config, options = {}) {
         const prev = lastBudgetRefreshAt.get(msg.accountId) || 0;
         if (now - prev >= BUDGET_REFRESH_DEBOUNCE_MS) {
           lastBudgetRefreshAt.set(msg.accountId, now);
-          pool.refreshAccountBudget(msg.accountId).catch(() => {});
+          pool.refreshAccountBudget(msg.accountId, { force: true }).catch(() => {});
         }
       }
     });
@@ -501,6 +595,7 @@ export async function runClusterPrimary(config, options = {}) {
     const meta = workersMeta.get(worker.id);
     const index = meta?.index ?? 0;
     workersMeta.delete(worker.id);
+    monitor.removeWorkerHealth(worker.id);
     inFlightDirty = true;
     if (!shuttingDown) {
       console.error(`Worker #${index} (pid ${worker.process.pid}) exited (${signal || code}), respawning...`);
@@ -522,6 +617,10 @@ export async function runClusterPrimary(config, options = {}) {
     shuttingDown = true;
     clearInterval(inFlightTimer);
     clearInterval(pinTimer);
+    if (budgetSnapshotTimer !== null) {
+      clearTimeout(budgetSnapshotTimer);
+      budgetSnapshotTimer = null;
+    }
     pool.stopBackgroundRefresh();
 
     const activeWorkers = [...workersMeta.values()].map((m) => m.worker);
@@ -607,13 +706,44 @@ export async function runClusterWorker(config) {
     safeIpcSend(process, { type: "hello" });
   });
 
+  // Accumulate event-loop delay over a 10s window (~500 ticks at 20ms resolution) so
+  // percentile(99) represents a true P99 rather than a single-tick 500ms MAX spike.
+  const ELD_RESET_MS = 10_000;
+  const ELD_REPORT_INTERVAL_MS = 3_000;
+  const eld = monitorEventLoopDelay({ resolution: 20 });
+  eld.enable();
+  let eldWindowStartedAt = Date.now();
+  let lastStableHealth = { p99Ms: 0, maxMs: 0 };
+  let lastHealthSentAt = 0;
+  const sampleWorkerHealth = (now = Date.now()) => {
+    const count = eld.count;
+    const curP99 = count > 0 && Number.isFinite(eld.percentile(99)) ? Math.max(0, Math.round(eld.percentile(99) / 1e6)) : 0;
+    const curMax = count > 0 && Number.isFinite(eld.max) ? Math.max(0, Math.round(eld.max / 1e6)) : 0;
+    const enoughSamples = count >= 100;
+    const p99Ms = enoughSamples ? curP99 : lastStableHealth.p99Ms || curP99;
+    const maxMs = enoughSamples ? curMax : Math.max(lastStableHealth.maxMs, curMax);
+    if (now - eldWindowStartedAt >= ELD_RESET_MS) {
+      lastStableHealth = { p99Ms: curP99, maxMs: curMax };
+      eld.reset();
+      eldWindowStartedAt = now;
+    }
+    return { p99Ms, maxMs, at: now };
+  };
+
   let store;
   const flushMetrics = () => {
     if (!store) return;
+    const now = Date.now();
     const batch = store.drainMetricsBatch();
-    if (batch) {
-      safeIpcSend(process, { type: "metrics_batch", ...batch });
-    }
+    const shouldReportHealth = now - lastHealthSentAt >= ELD_REPORT_INTERVAL_MS;
+    if (!batch && !shouldReportHealth) return;
+    const workerHealth = shouldReportHealth ? sampleWorkerHealth(now) : undefined;
+    if (workerHealth) lastHealthSentAt = now;
+    safeIpcSend(process, {
+      type: "metrics_batch",
+      ...(batch || {}),
+      ...(workerHealth ? { workerHealth } : {}),
+    });
   };
 
   store = new WorkerMirrorStore(config, initialSnapshot, {
@@ -642,6 +772,15 @@ export async function runClusterWorker(config) {
       onBucketCooldown(accountId, bucket, until) {
         safeIpcSend(process, { type: "bucket_cooldown", accountId, bucket, until });
       },
+      onModelBlock(accountId, modelId, until) {
+        safeIpcSend(process, { type: "model_block", accountId, modelId, until });
+      },
+      onTransientFailure(accountId, { reason, detail, at }) {
+        safeIpcSend(process, { type: "transient_failure", accountId, reason, detail, at });
+      },
+      onClearTransientStreak(accountId) {
+        safeIpcSend(process, { type: "clear_transient_streak", accountId });
+      },
       onPinSession(sessionId, accountId, expiresAt) {
         safeIpcSend(process, { type: "pin_session", sessionId, accountId, expiresAt });
       },
@@ -655,6 +794,11 @@ export async function runClusterWorker(config) {
     store,
     auth,
     pool,
+    monitor: {
+      record(sample) {
+        store.recordPerfSample(sample);
+      },
+    },
     startedAt,
     adminProxyTarget: {
       hostname: "127.0.0.1",
@@ -683,6 +827,7 @@ export async function runClusterWorker(config) {
     shuttingDown = true;
     clearInterval(metricsTimer);
     clearInterval(inFlightTimer);
+    eld.disable();
     try {
       const stopPromise = app.stop();
       await Promise.race([
@@ -714,6 +859,19 @@ export async function runClusterWorker(config) {
         break;
       case "bucket_cooldown":
         pool.applyRemoteBucketCooldown(msg.accountId, msg.bucket, msg.until);
+        break;
+      case "model_block":
+        pool.applyRemoteModelBlock(msg.accountId, msg.modelId, msg.until);
+        break;
+      case "transient_failure":
+        pool.applyRemoteTransientFailure(msg.accountId, {
+          reason: msg.reason,
+          detail: msg.detail,
+          at: msg.at,
+        });
+        break;
+      case "clear_transient_streak":
+        pool.applyRemoteClearTransientStreak(msg.accountId);
         break;
       case "clear_bucket_cooldowns":
         pool.applyRemoteClearBucketCooldowns(msg.accountId);

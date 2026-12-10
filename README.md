@@ -201,8 +201,9 @@ curl http://localhost:3080/v1/chat/completions \
 | `HTTP_PROXY` | 空 | 出站 HTTP 代理，例如 `http://127.0.0.1:7897` |
 | `HTTPS_PROXY` | 空 | 出站 HTTPS 代理，通常与 `HTTP_PROXY` 相同 |
 | `NO_PROXY` | `localhost,127.0.0.1,::1` | 不经过代理的地址列表 |
+| `OUTBOUND_IPS` | 空 | 逗号分隔的宿主机多出口 IP 列表；配置后为每个账号自动均衡并持久化固定绑定一个出口 IP（单账号永不跨 IP） |
 | `TRUST_PROXY` | `false` | 位于可信反向代理后时设为 `true` |
-| `MAX_BODY_BYTES` | `33554432` | 请求体上限，默认 32 MB |
+| `MAX_BODY_BYTES` | `134217728` | 请求体上限，默认 128 MB |
 | `WORKERS` | `auto` | Cluster Worker 进程数（`auto` 最多起 16 核，`1` 为单进程，支持 `1-64`） |
 | `LOG_MAX_ROWS` | `200000` | `request_logs` 明细表滚动保留行数上限（不影响小时级汇总统计） |
 | `LOG_FLUSH_INTERVAL_MS` | `1000` | SQLite 批量事务落盘周期（毫秒） |

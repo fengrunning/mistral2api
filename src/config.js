@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { isIP } from "node:net";
 import os from "node:os";
 import path from "node:path";
 
@@ -119,6 +120,23 @@ function parseNonNegInt(value, fallback, max) {
   return Math.min(max, Math.floor(num));
 }
 
+export function parseOutboundIps(raw) {
+  const items = Array.isArray(raw)
+    ? raw
+    : String(raw ?? "")
+        .split(/[\s,;]+/)
+        .filter(Boolean);
+  const seen = new Set();
+  const out = [];
+  for (const item of items) {
+    const ip = String(item ?? "").trim();
+    if (!ip || isIP(ip) === 0 || seen.has(ip)) continue;
+    seen.add(ip);
+    out.push(ip);
+  }
+  return out;
+}
+
 /**
  * Load runtime configuration from environment variables plus optional overrides.
  */
@@ -139,14 +157,20 @@ export function loadConfig(overrides = {}, env = process.env) {
   const seedBaseURL = String(overrides.seedBaseURL ?? env.MISTRAL_BASE_URL ?? DEFAULT_BASE_URL).trim() || DEFAULT_BASE_URL;
   const modelsDevUrl = String(overrides.modelsDevUrl ?? env.MISTRAL_MODELS_DEV_URL ?? "https://models.dev/api.json").trim();
   const trustProxy = parseBool(overrides.trustProxy ?? env.TRUST_PROXY, false);
-  const maxBodyBytes = Number.isFinite(Number(overrides.maxBodyBytes ?? env.MAX_BODY_BYTES))
-    ? Math.max(1024 * 64, Number(overrides.maxBodyBytes ?? env.MAX_BODY_BYTES))
-    : 32 * 1024 * 1024; // 32 MB to support multi-image chat payloads
+  const rawMaxBodyBytes = overrides.maxBodyBytes ?? env.MAX_BODY_BYTES;
+  const parsedMaxBodyBytes =
+    rawMaxBodyBytes === undefined || rawMaxBodyBytes === null || String(rawMaxBodyBytes).trim() === ""
+      ? NaN
+      : Number(rawMaxBodyBytes);
+  const maxBodyBytes = Number.isFinite(parsedMaxBodyBytes)
+    ? Math.max(1024 * 64, Math.floor(parsedMaxBodyBytes))
+    : 128 * 1024 * 1024; // 128 MB to support large multi-image chat payloads
   const workers = parseWorkers(overrides.workers ?? env.WORKERS);
   const logMaxRows = parseNonNegInt(overrides.logMaxRows ?? env.LOG_MAX_ROWS, 200_000, 2_000_000);
   const logFlushIntervalMs = parseNonNegInt(overrides.logFlushIntervalMs ?? env.LOG_FLUSH_INTERVAL_MS, 1_000, 10_000);
   const logErrorsOnly = parseBool(overrides.logErrorsOnly ?? env.LOG_ERRORS_ONLY, false);
   const usageCacheTtlMs = parseNonNegInt(overrides.usageCacheTtlMs ?? env.USAGE_CACHE_TTL_MS, 15_000, 300_000);
+  const outboundIps = parseOutboundIps(overrides.outboundIps ?? env.OUTBOUND_IPS);
 
   return {
     host,
@@ -168,6 +192,7 @@ export function loadConfig(overrides = {}, env = process.env) {
     logFlushIntervalMs,
     logErrorsOnly,
     usageCacheTtlMs,
+    outboundIps,
   };
 }
 

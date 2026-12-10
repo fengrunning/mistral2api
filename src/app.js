@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { AdminResponseCache, handleAdminApi, sendJson } from "./admin-api.js";
 import { AuthManager } from "./auth.js";
@@ -10,6 +11,7 @@ import { closeHttpClient } from "./http-client.js";
 import { PkceManager } from "./pkce.js";
 import { AccountPool } from "./pool.js";
 import { handleOpenAiChatCompletions, handleOpenAiModels } from "./proxy.js";
+import { PerformanceMonitor } from "./telemetry.js";
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PUBLIC_DIR = path.join(ROOT_DIR, "public");
@@ -21,6 +23,8 @@ const STATIC_ASSETS = new Map([
   ["/index.html", INDEX_ASSET],
   ["/accounts", INDEX_ASSET],
   ["/accounts/", INDEX_ASSET],
+  ["/monitor", INDEX_ASSET],
+  ["/monitor/", INDEX_ASSET],
   ["/models", INDEX_ASSET],
   ["/models/", INDEX_ASSET],
   ["/usage", INDEX_ASSET],
@@ -46,7 +50,7 @@ const CSP_HEADER = [
   "form-action 'self'",
 ].join("; ");
 
-function readJsonBody(req, maxBytes) {
+function readJsonBody(req, maxBytes, timing = null) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -69,8 +73,17 @@ function readJsonBody(req, maxBytes) {
     req.on("end", () => {
       if (settled) return;
       settled = true;
-      const raw = Buffer.concat(chunks).toString("utf8").trim();
-      if (raw.length === 0) {
+      if (timing) timing.bodyReadyAt = Date.now();
+      if (total === 0) {
+        resolve({});
+        return;
+      }
+      const buf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
+      chunks.length = 0;
+      const raw = buf.toString("utf8");
+      // Avoid allocating a multi-megabyte .trim() copy on large JSON bodies;
+      // JSON.parse natively ignores leading/trailing whitespace (RFC 8259).
+      if (raw.length <= 64 && raw.trim().length === 0) {
         resolve({});
         return;
       }
@@ -95,7 +108,7 @@ function setCorsHeaders(res) {
   res.setHeader("access-control-allow-origin", "*");
   res.setHeader("access-control-allow-methods", "GET, POST, OPTIONS");
   res.setHeader("access-control-allow-headers", "Authorization, Content-Type, X-Api-Key, X-Session-Id, X-Conversation-Id");
-  res.setHeader("access-control-expose-headers", "X-Mistral-Vibe-Account, X-Mistral-Vibe-Account-Id, X-Mistral-Vibe-Bucket, X-Mistral-Vibe-Failovers, X-Mistral-Vibe-Session, X-Mistral-Vibe-Offloaded-Images");
+  res.setHeader("access-control-expose-headers", "X-Mistral-Vibe-Account, X-Mistral-Vibe-Account-Id, X-Mistral-Vibe-Bucket, X-Mistral-Vibe-Failovers, X-Mistral-Vibe-Hedged, X-Mistral-Vibe-Session, X-Mistral-Vibe-Offloaded-Images");
 }
 
 function proxyAdminRequest(req, res, target) {
@@ -150,8 +163,18 @@ export function createGatewayApp(config, options = {}) {
           consoleBase: options.pkceConsoleBase,
         }));
   const adminCache = options.adminCache ?? new AdminResponseCache();
+  const monitor =
+    options.monitor ??
+    (options.adminProxyTarget
+      ? null
+      : (() => {
+          const m = new PerformanceMonitor();
+          m.seedFromStore(store);
+          return m;
+        })());
   const adminProxyTarget = options.adminProxyTarget ?? null;
   const adminOnly = options.adminOnly === true;
+  const hedgeDelayMs = options.hedgeDelayMs;
   const internalSecret = typeof options.internalSecret === "string" ? options.internalSecret : "";
   const manageStoreLifecycle = options.manageStoreLifecycle !== false && !options.store;
 
@@ -193,6 +216,7 @@ export function createGatewayApp(config, options = {}) {
           auth,
           pool,
           pkce,
+          monitor,
           body,
           startedAt,
           adminCache,
@@ -231,8 +255,34 @@ export function createGatewayApp(config, options = {}) {
           return;
         }
         if ((pathname === "/v1/chat/completions" || pathname === "/v1/chat/completions/") && method === "POST") {
-          const body = await readJsonBody(req, config.maxBodyBytes);
-          await handleOpenAiChatCompletions(req, res, { config, store, pool, auth, body });
+          // Authenticate BEFORE buffering/parsing up to 128 MB JSON bodies
+          const authResult = auth.authenticateProxy(req);
+          if (!authResult.ok) {
+            sendJson(res, authResult.status, {
+              error: {
+                message: authResult.error,
+                type: "invalid_request_error",
+                param: null,
+                code: "invalid_api_key",
+              },
+            });
+            return;
+          }
+          const reqTiming = { bodyReadyAt: 0 };
+          let body = await readJsonBody(req, config.maxBodyBytes, reqTiming);
+          const proxyCtx = {
+            config,
+            store,
+            pool,
+            auth,
+            authResult,
+            monitor,
+            body,
+            bodyReadyAt: reqTiming.bodyReadyAt || Date.now(),
+            hedgeDelayMs,
+          };
+          body = null;
+          await handleOpenAiChatCompletions(req, res, proxyCtx);
           return;
         }
         sendJson(res, 404, {
@@ -259,6 +309,7 @@ export function createGatewayApp(config, options = {}) {
           auth,
           pool,
           pkce,
+          monitor,
           body,
           startedAt,
           adminCache,
@@ -297,11 +348,41 @@ export function createGatewayApp(config, options = {}) {
     }
   });
 
-  // Allow long-running streaming responses & unlimited keep-alive reuse
+  // Allow long-running streaming responses while rotating Keep-Alive sockets periodically
+  // so cluster.SCHED_RR distributes traffic evenly across all workers instead of pinning.
   server.requestTimeout = 0;
   server.headersTimeout = 60_000;
   server.keepAliveTimeout = 65_000;
-  server.maxRequestsPerSocket = 0;
+  server.maxRequestsPerSocket = 200;
+
+  // Lightweight native C++ event-loop delay sampler for standalone (single-process) mode.
+  // In cluster mode, each worker reports its own event-loop delay inside metrics_batch IPC.
+  let localEld = null;
+  let localEldTimer = null;
+  if (!adminOnly && !adminProxyTarget && monitor && typeof monitor.recordWorkerHealth === "function") {
+    localEld = monitorEventLoopDelay({ resolution: 20 });
+    localEld.enable();
+    let localEldWindowStart = Date.now();
+    let lastStable = { p99Ms: 0, maxMs: 0 };
+    const reportLocalEld = () => {
+      if (!localEld) return;
+      const now = Date.now();
+      const count = localEld.count;
+      const curP99 = count > 0 && Number.isFinite(localEld.percentile(99)) ? Math.max(0, Math.round(localEld.percentile(99) / 1e6)) : 0;
+      const curMax = count > 0 && Number.isFinite(localEld.max) ? Math.max(0, Math.round(localEld.max / 1e6)) : 0;
+      const enough = count >= 100;
+      const p99Ms = enough ? curP99 : lastStable.p99Ms || curP99;
+      const maxMs = enough ? curMax : Math.max(lastStable.maxMs, curMax);
+      if (now - localEldWindowStart >= 10_000) {
+        lastStable = { p99Ms: curP99, maxMs: curMax };
+        localEld.reset();
+        localEldWindowStart = now;
+      }
+      monitor.recordWorkerHealth("standalone", { p99Ms, maxMs, at: now });
+    };
+    localEldTimer = setInterval(reportLocalEld, 3_000);
+    if (typeof localEldTimer.unref === "function") localEldTimer.unref();
+  }
 
   return {
     server,
@@ -309,6 +390,7 @@ export function createGatewayApp(config, options = {}) {
     auth,
     pool,
     pkce,
+    monitor,
     config,
     adminCache,
     async start(listenHost = config.host, listenPort = config.port) {
@@ -326,6 +408,14 @@ export function createGatewayApp(config, options = {}) {
       return typeof addr === "object" && addr ? addr : { address: listenHost, port: listenPort };
     },
     async stop() {
+      if (localEldTimer !== null) {
+        clearInterval(localEldTimer);
+        localEldTimer = null;
+      }
+      if (localEld) {
+        localEld.disable();
+        localEld = null;
+      }
       if (!adminOnly && !adminProxyTarget) {
         pool.stopBackgroundRefresh();
       }

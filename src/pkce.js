@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { ATTRIBUTION_UA, DEFAULT_BASE_URL, LEGAL_KEY } from "./config.js";
-import { upstreamFetch } from "./http-client.js";
+import { resolveAccountOutboundIp, upstreamFetch } from "./http-client.js";
 
 const DEFAULT_CONSOLE_BASE = "https://console.mistral.ai";
 const SIGN_IN_ATTEMPT_TTL_MS = 5 * 60 * 1000;
@@ -63,6 +63,7 @@ export class PkceManager {
   }
 
   async start({ accountId = "", name = "", baseURL = "", priority = 100 } = {}) {
+    let outboundIp = "";
     if (accountId) {
       const existing = this.store.getAccount(accountId);
       if (!existing) {
@@ -70,6 +71,9 @@ export class PkceManager {
         err.status = 404;
         throw err;
       }
+      outboundIp = resolveAccountOutboundIp(existing, this.pool?.config);
+    } else if (typeof this.store.pickLeastUsedOutboundIp === "function") {
+      outboundIp = this.store.pickLeastUsedOutboundIp();
     }
 
     const { verifier, challenge } = pkcePair();
@@ -78,6 +82,7 @@ export class PkceManager {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ code_challenge: challenge, code_challenge_method: "S256" }),
+      localAddress: outboundIp,
     });
 
     if (!created.ok) {
@@ -110,6 +115,7 @@ export class PkceManager {
       pollUrl,
       expiresAt,
       accountId: String(accountId || ""),
+      outboundIp,
       name: String(name || "").trim(),
       baseURL: String(baseURL || "").trim(),
       priority: Number.isFinite(Number(priority)) ? Math.round(Number(priority)) : 100,
@@ -128,7 +134,7 @@ export class PkceManager {
       return { httpStatus: 200, body: { status: "expired" } };
     }
 
-    const polled = await fetchJsonUrl(attempt.pollUrl);
+    const polled = await fetchJsonUrl(attempt.pollUrl, { localAddress: attempt.outboundIp });
     if (!polled.ok) {
       return { httpStatus: 200, body: { status: "pending", warning: `Poll returned HTTP ${polled.status}` } };
     }
@@ -163,6 +169,7 @@ export class PkceManager {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ exchange_token: exchangeToken, code_verifier: attempt.verifier }),
+      localAddress: attempt.outboundIp,
     });
     this.attempts.delete(processId);
 
@@ -185,6 +192,7 @@ export class PkceManager {
         name: attempt.name || `Mistral Vibe #${count + 1}`,
         apiKey: key,
         baseURL: attempt.baseURL || settings.defaultBaseURL || DEFAULT_BASE_URL,
+        outboundIp: attempt.outboundIp,
         priority: attempt.priority,
         enabled: true,
       });

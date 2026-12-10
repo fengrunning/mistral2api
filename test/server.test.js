@@ -26,6 +26,10 @@ describe("Mistral Vibe Gateway end-to-end server", () => {
   let mockState = {
     rateLimitKey: "vibe-key-1",
     stallStreamKey: "",
+    stallNonStreamKey: "",
+    empty200StreamKey: "",
+    slowStreamKey: "",
+    slowStreamDelayMs: 600,
     exhaustVibe: false,
     chatHits: [],
     pkceApproved: false,
@@ -124,14 +128,58 @@ describe("Mistral Vibe Gateway end-to-end server", () => {
           return;
         }
 
-        // Simulate a streaming account that sends HTTP 200 headers but hangs before emitting token #1
+        // Simulate a streaming account that sends HTTP 200 + an empty leading role chunk, then hangs before token #1
         if (mockState.stallStreamKey && key === mockState.stallStreamKey && jsonBody.stream) {
           res.writeHead(200, { "content-type": "text/event-stream" });
+          res.flushHeaders();
+          res.write(
+            'data: {"id":"chatcmpl-stall","object":"chat.completion.chunk","model":"deepseek-v4-1-flash-1017","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}\n\n',
+          );
+          const timer = setTimeout(() => {
+            if (!res.writableEnded) res.end();
+          }, 15_000);
+          timer.unref?.();
+          res.on("close", () => clearTimeout(timer));
+          return;
+        }
+
+        // Simulate a streaming account that delays meaningful output (for hedged race testing)
+        if (mockState.slowStreamKey && key === mockState.slowStreamKey && jsonBody.stream) {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.flushHeaders();
+          res.write(
+            'data: {"id":"chatcmpl-slow","object":"chat.completion.chunk","model":"deepseek-v4-1-flash-1017","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}\n\n',
+          );
+          const timer = setTimeout(() => {
+            if (!res.writableEnded) {
+              res.write(
+                'data: {"id":"chatcmpl-slow","object":"chat.completion.chunk","model":"deepseek-v4-1-flash-1017","choices":[{"index":0,"delta":{"content":"Slow leg reply"},"finish_reason":"stop"}]}\n\n',
+              );
+              res.write("data: [DONE]\n\n");
+              res.end();
+            }
+          }, mockState.slowStreamDelayMs);
+          timer.unref?.();
+          res.on("close", () => clearTimeout(timer));
+          return;
+        }
+
+        // Simulate an upstream HTTP 200 streaming endpoint that closes with 0 bytes (empty EOF)
+        if (mockState.empty200StreamKey && key === mockState.empty200StreamKey && jsonBody.stream) {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.end();
+          return;
+        }
+
+        // Simulate a non-streaming endpoint that sends HTTP 200 headers then stalls mid-body
+        if (mockState.stallNonStreamKey && key === mockState.stallNonStreamKey && !jsonBody.stream) {
+          res.writeHead(200, { "content-type": "application/json" });
           res.flushHeaders();
           const timer = setTimeout(() => {
             if (!res.writableEnded) res.end();
           }, 15_000);
-          req.on("close", () => clearTimeout(timer));
+          timer.unref?.();
+          res.on("close", () => clearTimeout(timer));
           return;
         }
 
@@ -143,7 +191,12 @@ describe("Mistral Vibe Gateway end-to-end server", () => {
         }
 
         if (jsonBody.stream) {
-          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.writeHead(200, {
+            "content-type": "text/event-stream",
+            "x-kong-upstream-latency": "42",
+            "x-kong-proxy-latency": "3",
+            "x-envoy-upstream-service-time": "28",
+          });
           res.write(
             'data: {"id":"chatcmpl-s1","object":"chat.completion.chunk","model":"deepseek-v4-1-flash-1017","choices":[{"index":0,"delta":{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"thinking..."}]}]}}]}\n\n',
           );
@@ -222,14 +275,14 @@ describe("Mistral Vibe Gateway end-to-end server", () => {
     assert.equal(health.ok, true);
     assert.equal(health.pool.total, 0);
 
-    for (const routePath of ["/", "/accounts", "/accounts/", "/models", "/usage", "/gateway"]) {
+    for (const routePath of ["/", "/accounts", "/accounts/", "/monitor", "/monitor/", "/models", "/usage", "/gateway"]) {
       const htmlRes = await fetch(`${appBase}${routePath}`);
       assert.equal(htmlRes.status, 200, `expected 200 for ${routePath}`);
       assert.match(htmlRes.headers.get("content-security-policy") || "", /script-src 'self'/);
       const html = await htmlRes.text();
       assert.ok(html.includes("Mistral Vibe Gateway"));
       assert.ok(html.includes('id="toast-region"'));
-      assert.ok(html.includes('href="/accounts"') && html.includes('href="/models"') && html.includes('href="/usage"') && html.includes('href="/gateway"'));
+      assert.ok(html.includes('href="/accounts"') && html.includes('href="/monitor"') && html.includes('href="/models"') && html.includes('href="/usage"') && html.includes('href="/gateway"'));
     }
   });
 
@@ -567,5 +620,242 @@ describe("Mistral Vibe Gateway end-to-end server", () => {
     const stallBody = await stallRes.text();
     assert.ok(stallBody.includes('"content":"Hello from stream!"'));
     mockState.stallStreamKey = "";
+
+    // 13. Pre-body auth guard: invalid API key is rejected 401 BEFORE parsing malformed JSON body
+    const badAuthRes = await fetch(`${appBase}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        authorization: "Bearer invalid-key-xyz",
+        "content-type": "application/json",
+      },
+      body: "{not-valid-json",
+    });
+    assert.equal(badAuthRes.status, 401);
+
+    // 14. Empty HTTP 200 stream EOF fails over to a healthy account instead of returning empty 200
+    app.store.clearAccountCooldown(acc1.id);
+    app.pool.recordAccountSuccess(acc2.id);
+    mockState.rateLimitKey = "";
+    mockState.empty200StreamKey = "vibe-key-2";
+    app.pool.pinSession("sess-empty-eof", acc2.id);
+    const emptyEofRes = await fetch(`${appBase}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${proxyKey}`,
+        "content-type": "application/json",
+        "x-session-id": "sess-empty-eof",
+      },
+      body: JSON.stringify({
+        model: "deepseek-v4-1-flash-1017",
+        messages: [{ role: "user", content: "Handle empty 200 EOF" }],
+        stream: true,
+      }),
+    });
+    assert.equal(emptyEofRes.status, 200);
+    assert.equal(emptyEofRes.headers.get("x-mistral-vibe-failovers"), "1");
+    assert.notEqual(emptyEofRes.headers.get("x-mistral-vibe-account"), "Backup-2");
+    assert.ok((await emptyEofRes.text()).includes('"content":"Hello from stream!"'));
+    mockState.empty200StreamKey = "";
+
+    // 15. Non-stream HTTP 200 body stall still honors nonStreamHeadersTimeoutSec and fails over
+    app.pool.recordAccountSuccess(acc2.id);
+    mockState.stallNonStreamKey = "vibe-key-2";
+    app.pool.pinSession("sess-nonstream-stall", acc2.id);
+    await fetch(`${appBase}/api/settings`, {
+      method: "PATCH",
+      headers: adminHeaders,
+      body: JSON.stringify({ nonStreamHeadersTimeoutSec: 1 }),
+    });
+    const nonStreamStallRes = await fetch(`${appBase}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${proxyKey}`,
+        "content-type": "application/json",
+        "x-session-id": "sess-nonstream-stall",
+      },
+      body: JSON.stringify({
+        model: "deepseek-v4-1-flash-1017",
+        messages: [{ role: "user", content: "Recover from stalled 200 JSON body" }],
+      }),
+    });
+    assert.equal(nonStreamStallRes.status, 200);
+    assert.equal(nonStreamStallRes.headers.get("x-mistral-vibe-failovers"), "1");
+    assert.notEqual(nonStreamStallRes.headers.get("x-mistral-vibe-account"), "Backup-2");
+    assert.equal((await nonStreamStallRes.json()).choices[0].message.content, "Hello from non-stream!");
+    mockState.stallNonStreamKey = "";
+
+    // 16. Stateless short single-turn probe ("hi") skips sticky pinning & x-mistral-vibe-session
+    const probe1 = await fetch(`${appBase}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${proxyKey}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "deepseek-v4-1-flash-1017",
+        messages: [{ role: "user", content: "hi" }],
+        stream: true,
+      }),
+    });
+    assert.equal(probe1.status, 200);
+    assert.equal(probe1.headers.get("x-mistral-vibe-session"), null);
+    await probe1.text();
+
+    // 17. Dynamic candidate reselection during failover skips an account that cooled down mid-flight
+    const allAccs = app.store.listAccounts().filter((a) => a.enabled);
+    const targetAccs = allAccs.slice(0, 3);
+    for (const a of allAccs.slice(3)) {
+      app.store.updateAccount(a.id, { enabled: false });
+    }
+    app.store.updateAccount(targetAccs[0].id, { priority: 1 });
+    app.store.updateAccount(targetAccs[1].id, { priority: 2 });
+    app.store.updateAccount(targetAccs[2].id, { priority: 3 });
+    for (const acc of targetAccs) {
+      app.pool.clearBucketCooldowns(acc.id);
+      app.store.clearAccountCooldown(acc.id);
+    }
+    await fetch(`${appBase}/api/settings`, {
+      method: "PATCH",
+      headers: adminHeaders,
+      body: JSON.stringify({ firstTokenTimeoutSec: 1, routingStrategy: "smart", stickySession: false }),
+    });
+    const secret0 = app.store.getAccount(targetAccs[0].id, { includeSecrets: true }).apiKey;
+    mockState.stallStreamKey = secret0;
+    const dynPromise = fetch(`${appBase}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${proxyKey}`,
+        "content-type": "application/json",
+        "x-session-id": "sess-dyn-reselect",
+      },
+      body: JSON.stringify({
+        model: "deepseek-v4-1-flash-1017",
+        messages: [{ role: "user", content: "Verify dynamic candidate reselection" }],
+        stream: true,
+      }),
+    });
+    // Cool down candidate #2 AFTER request starts but BEFORE candidate #1 times out at 1s
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    app.store.setAccountCooldown(targetAccs[1].id, {
+      until: Date.now() + 60_000,
+      reason: "429 RATE_LIMIT",
+      lastError: "cooled down mid-flight",
+    });
+    const dynRes = await dynPromise;
+    assert.equal(dynRes.status, 200);
+    assert.equal(dynRes.headers.get("x-mistral-vibe-account-id"), targetAccs[2].id);
+    assert.equal(dynRes.headers.get("x-mistral-vibe-failovers"), "1");
+    await dynRes.text();
+    mockState.stallStreamKey = "";
+
+    // 18. Real-time Performance Monitor endpoint & 0-token egress probe
+    const mon = await fetch(`${appBase}/api/monitor?window=5m&refresh=1`, { headers: { cookie } }).then((r) => r.json());
+    assert.equal(mon.ok, true);
+    assert.equal(mon.window, "5m");
+    assert.ok(mon.diagnosis && typeof mon.diagnosis.headline === "string");
+    assert.ok(mon.summary.totalRequests >= 4);
+    assert.equal(mon.summary.upstreamKongMs.p50, 45);
+    assert.equal(mon.summary.upstreamEnvoyMs.p50, 28);
+    assert.ok(Array.isArray(mon.timeline) && mon.timeline.length >= 5);
+
+    const probe1Res = await fetch(`${appBase}/api/monitor/probe`, { method: "POST", headers: adminHeaders }).then((r) => r.json());
+    assert.equal(probe1Res.ok, true);
+    assert.ok(Array.isArray(probe1Res.results) && probe1Res.results.length >= 1);
+    assert.equal(probe1Res.results[0].ok, true);
+    const probe2Res = await fetch(`${appBase}/api/monitor/probe`, { method: "POST", headers: adminHeaders }).then((r) => r.json());
+    assert.equal(probe2Res.cached, true);
+  });
+
+  it("races hedged streaming legs cleanly and disables hedging when pool is saturated", async () => {
+    const hedgeDir = mkdtempSync(path.join(os.tmpdir(), "mvg-hedge-"));
+    const hedgeCfg = loadConfig({
+      host: "127.0.0.1",
+      port: 0,
+      dataDir: hedgeDir,
+      dbPath: path.join(hedgeDir, "gateway.db"),
+      adminToken: ADMIN_TOKEN,
+      seedBaseURL: `${mockBase}/v1`,
+      modelsDevUrl: `${mockBase}/no-models-dev`,
+    });
+    const hedgeApp = createGatewayApp(hedgeCfg, {
+      enableBackgroundRefresh: false,
+      hedgeDelayMs: 80,
+    });
+    const addr = await hedgeApp.start();
+    const hedgeBase = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const a1 = hedgeApp.store.createAccount({ name: "Slow-1", apiKey: "hedge-slow-1", baseURL: `${mockBase}/v1`, priority: 1 });
+      const a2 = hedgeApp.store.createAccount({ name: "Fast-2", apiKey: "hedge-fast-2", baseURL: `${mockBase}/v1`, priority: 2 });
+      const { plaintext: proxyKey } = hedgeApp.store.createProxyKey({ name: "Hedge Client" });
+      hedgeApp.store.updateSettings({
+        firstTokenTimeoutSec: 5,
+        routingStrategy: "smart",
+        stickySession: true,
+        maxConcurrentPerAccount: 2,
+      });
+
+      // 1. Slow-1 delays 700ms -> at 80ms hedge launches Fast-2 -> Fast-2 wins well under 500ms,
+      //    Slow-1 is canceled cleanly with zero inFlight leak and no false penalty!
+      mockState.slowStreamKey = "hedge-slow-1";
+      mockState.slowStreamDelayMs = 700;
+      const t0 = Date.now();
+      const hedgedRes = await fetch(`${hedgeBase}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${proxyKey}`,
+          "content-type": "application/json",
+          "x-session-id": "sess-hedge-race",
+        },
+        body: JSON.stringify({
+          model: "deepseek-v4-1-flash-1017",
+          messages: [{ role: "user", content: "Trigger 80ms smart hedged race" }],
+          stream: true,
+        }),
+      });
+      const elapsed = Date.now() - t0;
+      assert.equal(hedgedRes.status, 200);
+      assert.equal(hedgedRes.headers.get("x-mistral-vibe-account"), "Fast-2");
+      assert.equal(hedgedRes.headers.get("x-mistral-vibe-hedged"), "1");
+      assert.equal(hedgedRes.headers.get("x-mistral-vibe-failovers"), "0");
+      assert.ok(elapsed < 500, `expected hedged race to finish well under 500ms, took ${elapsed}ms`);
+      assert.ok((await hedgedRes.text()).includes('"content":"Hello from stream!"'));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      assert.equal(hedgeApp.pool.getTotalInFlight(), 0);
+      assert.equal(hedgeApp.store.getAccount(a1.id).cooldownUntil, 0);
+
+      // 2. Pool saturation safeguard: when all backup accounts are at/above maxConcurrentPerAccount,
+      //    hedging auto-disables so it does NOT spawn parallel load; Slow-1 finishes on its own.
+      hedgeApp.pool.pinSession("sess-hedge-sat", a1.id);
+      hedgeApp.pool.acquireAccount(a2.id);
+      hedgeApp.pool.acquireAccount(a2.id); // a2 is now at softCap (2/2)
+      mockState.slowStreamDelayMs = 180;
+      const hitsBefore = mockState.chatHits.length;
+      const satRes = await fetch(`${hedgeBase}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${proxyKey}`,
+          "content-type": "application/json",
+          "x-session-id": "sess-hedge-sat",
+        },
+        body: JSON.stringify({
+          model: "deepseek-v4-1-flash-1017",
+          messages: [{ role: "user", content: "Saturated pool skips hedging" }],
+          stream: true,
+        }),
+      });
+      assert.equal(satRes.status, 200);
+      assert.equal(satRes.headers.get("x-mistral-vibe-account"), "Slow-1");
+      assert.equal(satRes.headers.get("x-mistral-vibe-hedged"), null);
+      assert.ok((await satRes.text()).includes("Slow leg reply"));
+      assert.equal(mockState.chatHits.length - hitsBefore, 1);
+      hedgeApp.pool.releaseAccount(a2.id);
+      hedgeApp.pool.releaseAccount(a2.id);
+      assert.equal(hedgeApp.pool.getTotalInFlight(), 0);
+    } finally {
+      mockState.slowStreamKey = "";
+      await hedgeApp.stop();
+      rmSync(hedgeDir, { recursive: true, force: true });
+    }
   });
 });

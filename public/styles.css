@@ -1400,3 +1400,340 @@ dialog::backdrop {
   background: var(--bg-subtle);
   font-size: 0.875rem;
 }
+
+/* Real-Time Performance Monitor (/monitor) */
+.monitor-verdict {
+  display: grid;
+  gap: 0.85rem;
+  border-inline-start: 4px solid var(--border);
+}
+
+.monitor-verdict-success {
+  border-inline-start-color: var(--success);
+  background: color-mix(in srgb, var(--success) 6%, var(--bg-surface));
+}
+
+.monitor-verdict-warn {
+  border-inline-start-color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 7%, var(--bg-surface));
+}
+
+.monitor-verdict-danger {
+  border-inline-start-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 8%, var(--bg-surface));
+}
+
+.monitor-verdict-info {
+  border-inline-start-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg-surface));
+}
+
+.monitor-verdict-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+}
+
+.monitor-verdict-title-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  min-inline-size: 0;
+}
+
+.monitor-verdict-headline {
+  font-size: 1.08rem;
+  font-weight: 650;
+  margin: 0;
+}
+
+.monitor-gauge-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 0.75rem;
+}
+
+.monitor-gauge {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.65rem 0.8rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  min-inline-size: 0;
+}
+
+.monitor-gauge-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.8rem;
+}
+
+.monitor-gauge-label {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.monitor-gauge-val {
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.monitor-progress {
+  appearance: none;
+  -webkit-appearance: none;
+  inline-size: 100%;
+  block-size: 8px;
+  border: 0 solid;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  overflow: clip;
+  display: block;
+}
+
+.monitor-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+.monitor-progress::-webkit-progress-value {
+  background: var(--success);
+  border-radius: 999px;
+  transition: inline-size 220ms ease;
+}
+
+.monitor-progress::-moz-progress-bar {
+  background: var(--success);
+  border-radius: 999px;
+}
+
+.monitor-progress.tone-warn::-webkit-progress-value {
+  background: var(--warn);
+}
+
+.monitor-progress.tone-warn::-moz-progress-bar {
+  background: var(--warn);
+}
+
+.monitor-progress.tone-danger::-webkit-progress-value {
+  background: var(--danger);
+}
+
+.monitor-progress.tone-danger::-moz-progress-bar {
+  background: var(--danger);
+}
+
+.monitor-progress.tone-accent::-webkit-progress-value {
+  background: var(--accent);
+}
+
+.monitor-progress.tone-accent::-moz-progress-bar {
+  background: var(--accent);
+}
+
+.monitor-reason-list {
+  margin: 0;
+  padding-inline-start: 1.2rem;
+  display: grid;
+  gap: 0.3rem;
+  font-size: 0.875rem;
+  color: var(--text-secondary);
+}
+
+.monitor-probe-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 0.65rem;
+}
+
+.monitor-probe-tile {
+  display: grid;
+  gap: 0.3rem;
+  padding: 0.7rem 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+}
+
+.monitor-probe-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.monitor-probe-nums {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.75rem;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.monitor-chart-figure {
+  margin: 0;
+  display: grid;
+  gap: 0.55rem;
+}
+
+.monitor-chart-wrap {
+  inline-size: 100%;
+  min-block-size: 210px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  padding: 0.5rem;
+}
+
+.monitor-chart-svg {
+  display: block;
+  inline-size: 100%;
+  block-size: auto;
+  max-block-size: 225px;
+}
+
+.monitor-grid-line {
+  stroke: var(--border);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.monitor-axis-label {
+  fill: var(--text-muted);
+  font-size: 10px;
+  font-family: var(--font-mono);
+}
+
+.monitor-bar-p90 {
+  fill: color-mix(in srgb, var(--warn) 48%, transparent);
+}
+
+.monitor-bar-p50 {
+  fill: var(--accent);
+}
+
+.monitor-bar-kong {
+  fill: var(--success);
+}
+
+.monitor-bar-err {
+  fill: var(--danger);
+}
+
+.monitor-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.1rem;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.38rem;
+}
+
+.legend-swatch {
+  display: inline-block;
+  inline-size: 10px;
+  block-size: 10px;
+  border-radius: 3px;
+}
+
+.swatch-p90 {
+  background: color-mix(in srgb, var(--warn) 65%, transparent);
+}
+
+.swatch-p50 {
+  background: var(--accent);
+}
+
+.swatch-kong {
+  background: var(--success);
+}
+
+.monitor-buckets {
+  display: grid;
+  gap: 0.45rem;
+  padding-block-end: 0.45rem;
+}
+
+.monitor-bucket-row {
+  display: grid;
+  grid-template-columns: 74px minmax(0, 1fr) 92px;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.monitor-bucket-label {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.monitor-bucket-count {
+  text-align: end;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.monitor-tiers-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 0.6rem;
+  padding-block-start: 0.35rem;
+  border-block-start: 1px solid var(--border);
+}
+
+.monitor-tier-card {
+  display: grid;
+  gap: 0.25rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  min-inline-size: 0;
+}
+
+.monitor-tier-title {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.monitor-tier-p50 {
+  font-size: 1.05rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.monitor-tier-meta {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.monitor-latency-hot {
+  color: var(--danger);
+  font-weight: 650;
+}
+
+.monitor-latency-warn {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.monitor-latency-ok {
+  color: var(--success);
+  font-weight: 600;
+}

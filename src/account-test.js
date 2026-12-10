@@ -1,5 +1,5 @@
 import { ATTRIBUTION_UA, DEFAULT_BASE_URL, DEFAULT_GATEWAY_SETTINGS } from "./config.js";
-import { upstreamFetch } from "./http-client.js";
+import { resolveAccountOutboundIp, upstreamFetch } from "./http-client.js";
 import {
   extractContentParts,
   MistralSseTransformer,
@@ -96,7 +96,7 @@ function inspectTransformedSse(text, accumulator) {
  * This intentionally bypasses pool selection, cooldowns, request logs, and failover so
  * the dashboard test reflects exactly the selected account and never disturbs routing.
  */
-export async function runAccountStreamTest({ account, modelId, modelEntry, settings, bucket = "vibe" }) {
+export async function runAccountStreamTest({ account, modelId, modelEntry, settings, bucket = "vibe", config = null }) {
   const startedAt = Date.now();
   const bearerKey = bucket === "api" ? account.studioApiKey || account.apiKey : account.apiKey;
   const baseURL = (account.baseURL || settings.defaultBaseURL || DEFAULT_BASE_URL).replace(/\/+$/, "");
@@ -183,6 +183,7 @@ export async function runAccountStreamTest({ account, modelId, modelEntry, setti
         },
         body: payloadJson,
         signal: controller.signal,
+        localAddress: resolveAccountOutboundIp(account, config),
       });
     } catch (err) {
       return {

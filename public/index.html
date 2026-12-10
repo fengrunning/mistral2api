@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <title>Mistral Vibe Gateway</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/styles.css?v=9">
+  <link rel="stylesheet" href="/styles.css?v=11">
 </head>
 <body>
   <div id="live-status" class="visually-hidden" role="status" aria-live="polite"></div>
@@ -74,6 +74,7 @@
 
         <nav class="site-nav" aria-label="控制台主导航">
           <a href="/accounts" class="nav-link" id="nav-link-accounts" data-page="accounts" aria-current="page">账号池</a>
+          <a href="/monitor" class="nav-link" id="nav-link-monitor" data-page="monitor">性能监控</a>
           <a href="/models" class="nav-link" id="nav-link-models" data-page="models">模型目录</a>
           <a href="/usage" class="nav-link" id="nav-link-usage" data-page="usage">用量与成本</a>
           <a href="/gateway" class="nav-link" id="nav-link-gateway" data-page="gateway">网关与设置</a>
@@ -114,7 +115,7 @@
                     id="account-search-input"
                     name="q"
                     type="search"
-                    placeholder="按账号名称、Key 或套餐搜索…"
+                    placeholder="按账号名称、Key、套餐或出口 IP 搜索…"
                     autocorrect="off"
                     autocapitalize="none"
                     spellcheck="false"
@@ -125,6 +126,7 @@
                 <button type="button" class="seg-btn" data-account-filter="all" aria-pressed="true">全部</button>
                 <button type="button" class="seg-btn" data-account-filter="vibe" aria-pressed="false">Vibe</button>
                 <button type="button" class="seg-btn" data-account-filter="api" aria-pressed="false">Studio/API</button>
+                <button type="button" class="seg-btn" data-account-filter="exhausted" aria-pressed="false">已耗尽</button>
                 <button type="button" class="seg-btn" data-account-filter="cooling" aria-pressed="false">冷却中</button>
                 <button type="button" class="seg-btn" data-account-filter="disabled" aria-pressed="false">已停用</button>
               </div>
@@ -170,6 +172,75 @@
               <button type="button" id="accounts-page-next" class="btn btn-sm" disabled>下一页</button>
               <button type="button" id="accounts-page-last" class="btn btn-sm" disabled>末页</button>
             </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PAGE 1B: Real-Time Performance Monitor (/monitor) -->
+      <section id="panel-monitor" data-page="monitor" aria-label="性能监控" class="stack-lg" hidden>
+        <div class="section-header">
+          <div>
+            <h2>整体性能监控</h2>
+            <p class="muted">一眼看清现在整体卡不卡、是 Mistral 官方卡还是我们号池/网络卡。每 10 秒静默刷新，聚合仅在独立协调进程执行，零代理开销。</p>
+          </div>
+          <div class="btn-row">
+            <div class="segmented" role="group" aria-label="监控时间窗口" id="monitor-window-group">
+              <button type="button" class="seg-btn" data-monitor-window="5m" aria-pressed="true">5 分钟</button>
+              <button type="button" class="seg-btn" data-monitor-window="15m" aria-pressed="false">15 分钟</button>
+              <button type="button" class="seg-btn" data-monitor-window="1h" aria-pressed="false">1 小时</button>
+            </div>
+            <button type="button" id="btn-monitor-probe" class="btn">探测官方延迟</button>
+            <button type="button" id="btn-refresh-monitor" class="btn">刷新</button>
+          </div>
+        </div>
+
+        <article id="monitor-verdict-card" class="card monitor-verdict monitor-verdict-neutral" aria-labelledby="monitor-verdict-headline">
+          <div class="monitor-verdict-head">
+            <div class="monitor-verdict-title-group">
+              <span id="monitor-verdict-badge" class="chip chip-neutral">分析中…</span>
+              <h3 id="monitor-verdict-headline" class="monitor-verdict-headline">正在读取实时性能…</h3>
+            </div>
+            <span id="monitor-updated-at" class="hint tabular">—</span>
+          </div>
+          <p id="monitor-verdict-summary" class="muted">等待数据加载…</p>
+          <div id="monitor-verdict-gauges" class="monitor-gauge-grid"></div>
+          <ul id="monitor-verdict-reasons" class="monitor-reason-list"></ul>
+        </article>
+
+        <div id="monitor-probe-panel" class="card stack-sm" hidden>
+          <div class="section-header compact-header">
+            <div>
+              <h3>实时直连官方测速（0 Token）</h3>
+              <p id="monitor-probe-meta" class="hint">实测各出口到 Mistral 官方的网络往返与官方处理耗时。</p>
+            </div>
+          </div>
+          <div id="monitor-probe-grid" class="monitor-probe-grid"></div>
+        </div>
+
+        <div class="stat-grid" id="monitor-stats"></div>
+
+        <div class="two-col">
+          <div class="card stack-sm">
+            <div class="section-header compact-header">
+              <div>
+                <h3 id="monitor-timeline-caption">首字延迟趋势（端到端 vs 官方耗时）</h3>
+                <p class="hint">若橙柱和绿柱贴得很近，说明慢在官方；若差得很远，说明慢在我们号池或网络。</p>
+              </div>
+            </div>
+            <figure class="monitor-chart-figure">
+              <div id="monitor-timeline-wrap" class="monitor-chart-wrap"></div>
+              <figcaption class="monitor-chart-legend">
+                <span class="legend-item"><span class="legend-swatch swatch-p90" aria-hidden="true"></span>端到端 P90</span>
+                <span class="legend-item"><span class="legend-swatch swatch-p50" aria-hidden="true"></span>端到端 P50</span>
+                <span class="legend-item"><span class="legend-swatch swatch-kong" aria-hidden="true"></span>Mistral 官方 P50</span>
+              </figcaption>
+            </figure>
+          </div>
+
+          <div class="card stack-sm">
+            <h3>首字快慢分布 &amp; 上下文对比</h3>
+            <div id="monitor-buckets" class="monitor-buckets"></div>
+            <div id="monitor-tiers-grid" class="monitor-tiers-grid" aria-label="按上下文长度拆解首字速度"></div>
           </div>
         </div>
       </section>
@@ -606,6 +677,22 @@
         </div>
       </div>
 
+      <div class="field" id="acc-outboundIp-field">
+        <label for="acc-outboundIp">固定出口 IP（可选）</label>
+        <input
+          id="acc-outboundIp"
+          name="outboundIp"
+          type="text"
+          list="acc-outboundIp-list"
+          autocorrect="off"
+          autocapitalize="none"
+          spellcheck="false"
+          placeholder="留空则按出口 IP 池自动均衡固定分配"
+        >
+        <datalist id="acc-outboundIp-list"></datalist>
+        <span id="acc-outboundIp-hint" class="hint">绑定后该账号所有请求固定从该 IP 发出，不跨 IP 漂移。</span>
+      </div>
+
       <div id="acc-form-error" class="field-error" role="alert"></div>
 
       <div class="dialog-actions">
@@ -793,6 +880,6 @@
     </form>
   </dialog>
 
-  <script type="module" src="/app.js?v=14"></script>
+  <script type="module" src="/app.js?v=22"></script>
 </body>
 </html>

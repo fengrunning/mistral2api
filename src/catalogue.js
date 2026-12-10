@@ -312,6 +312,7 @@ export async function discoverModelsFromAccount(
       authorization: `Bearer ${key}`,
     },
     signal: signal ?? AbortSignal.timeout(15000),
+    localAddress: account.outboundIp,
   });
 
   if (typeof onHeaders === "function") onHeaders(response.headers, response.status);

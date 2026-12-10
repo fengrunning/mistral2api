@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { isIP } from "node:net";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { DEFAULT_BASE_URL, DEFAULT_GATEWAY_SETTINGS, LEGAL_KEY, normalizeGatewaySettings } from "./config.js";
@@ -176,6 +177,7 @@ export class GatewayStore {
     this.#prepareStatements();
     this.seedFromEnv();
     this.#reloadAllCaches();
+    this.ensureAccountOutboundIps();
     this.#startFlushTimer();
   }
 
@@ -405,6 +407,7 @@ export class GatewayStore {
         enabled INTEGER NOT NULL DEFAULT 1,
         priority INTEGER NOT NULL DEFAULT 100,
         base_url TEXT NOT NULL DEFAULT '${DEFAULT_BASE_URL}',
+        outbound_ip TEXT NOT NULL DEFAULT '',
         api_key_enc TEXT NOT NULL,
         api_key_hint TEXT NOT NULL DEFAULT '',
         studio_key_enc TEXT NOT NULL DEFAULT '',
@@ -514,6 +517,12 @@ export class GatewayStore {
       CREATE INDEX IF NOT EXISTS idx_usage_sessions_last_at ON usage_sessions(last_at DESC);
       CREATE INDEX IF NOT EXISTS idx_usage_sessions_cost ON usage_sessions(cost_usd DESC, total_tokens DESC);
     `);
+
+    // Additive migration for existing DBs created before accounts.outbound_ip existed
+    const accountCols = this.db.prepare("PRAGMA table_info(accounts)").all();
+    if (!accountCols.some((c) => c.name === "outbound_ip")) {
+      this.db.exec("ALTER TABLE accounts ADD COLUMN outbound_ip TEXT NOT NULL DEFAULT ''");
+    }
 
     // Additive migration for existing DBs created before proxy_keys.key_enc existed
     const proxyKeyCols = this.db.prepare("PRAGMA table_info(proxy_keys)").all();
@@ -646,6 +655,7 @@ export class GatewayStore {
       enabled: row.enabled === 1,
       priority: Number(row.priority),
       baseURL: row.base_url || DEFAULT_BASE_URL,
+      outboundIp: row.outbound_ip || "",
       hasApiKey: row.api_key_enc.length > 0,
       apiKeyHint: row.api_key_hint || "",
       hasStudioKey: row.studio_key_enc.length > 0,
@@ -691,7 +701,99 @@ export class GatewayStore {
     return acc ? { ...acc } : undefined;
   }
 
-  createAccount({ name, apiKey, studioApiKey = "", baseURL = DEFAULT_BASE_URL, enabled = true, priority = 100 }) {
+  #isAccountBothSnapshotsExhausted(acc) {
+    const vibePct = acc.vibe?.percent;
+    const apiPct = acc.apiMeter?.percent;
+    const vibeFull = typeof vibePct === "number" && !acc.vibe?.paygEnabled && !acc.vibePayg && vibePct >= 99.9;
+    const apiFull = typeof apiPct === "number" && !acc.apiMeter?.paygEnabled && !acc.payg && apiPct >= 99.9;
+    return vibeFull && apiFull;
+  }
+
+  pickLeastUsedOutboundIp(poolIps = this.config.outboundIps) {
+    const ips = Array.isArray(poolIps) ? poolIps.filter((ip) => isIP(String(ip || "").trim()) > 0) : [];
+    if (ips.length === 0) return "";
+    const stats = new Map(ips.map((ip, index) => [ip, { ip, index, active: 0, enabled: 0, total: 0 }]));
+    for (const acc of this.accountsPublic) {
+      const stat = stats.get(acc.outboundIp);
+      if (!stat) continue;
+      stat.total += 1;
+      if (acc.enabled) {
+        stat.enabled += 1;
+        if (!this.#isAccountBothSnapshotsExhausted(acc)) stat.active += 1;
+      }
+    }
+    const ordered = [...stats.values()].sort(
+      (a, b) => a.active - b.active || a.enabled - b.enabled || a.total - b.total || a.index - b.index,
+    );
+    return ordered[0]?.ip || "";
+  }
+
+  /**
+   * Permanently bind a fixed outbound IP to every account that does not yet have one,
+   * and automatically reassign accounts whose saved outbound IP was removed from
+   * `config.outboundIps` so dead/removed egress IPs never stay stuck in SQLite.
+   * Existing accounts with a still-valid outbound_ip are never reassigned when adding new IPs.
+   */
+  ensureAccountOutboundIps() {
+    const ips = Array.isArray(this.config.outboundIps) ? this.config.outboundIps : [];
+    if (ips.length === 0) return 0;
+    const allowed = new Set(ips);
+    const needsAssign = this.accountsPublic.filter((acc) => !acc.outboundIp || !allowed.has(acc.outboundIp));
+    if (needsAssign.length === 0) return 0;
+
+    // Assign active (enabled & non-exhausted) accounts first so live traffic splits evenly
+    const orderedUnassigned = [...needsAssign].sort((a, b) => {
+      const rank = (acc) => (!acc.enabled ? 2 : this.#isAccountBothSnapshotsExhausted(acc) ? 1 : 0);
+      return rank(a) - rank(b) || a.priority - b.priority || a.createdAt - b.createdAt;
+    });
+
+    const stats = new Map(ips.map((ip, index) => [ip, { ip, index, active: 0, enabled: 0, total: 0 }]));
+    for (const acc of this.accountsPublic) {
+      const stat = stats.get(acc.outboundIp);
+      if (!stat) continue;
+      stat.total += 1;
+      if (acc.enabled) {
+        stat.enabled += 1;
+        if (!this.#isAccountBothSnapshotsExhausted(acc)) stat.active += 1;
+      }
+    }
+
+    const now = Date.now();
+    const stmt = this.db.prepare("UPDATE accounts SET outbound_ip = ?, updated_at = ? WHERE id = ? AND outbound_ip = ?");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const acc of orderedUnassigned) {
+        const chosen = [...stats.values()].sort(
+          (a, b) => a.active - b.active || a.enabled - b.enabled || a.total - b.total || a.index - b.index,
+        )[0];
+        if (!chosen) break;
+        stmt.run(chosen.ip, now, acc.id, acc.outboundIp || "");
+        chosen.total += 1;
+        if (acc.enabled) {
+          chosen.enabled += 1;
+          if (!this.#isAccountBothSnapshotsExhausted(acc)) chosen.active += 1;
+        }
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+
+    this.#reloadAccountsCache();
+    this.#notifyStateChange("accounts");
+    return orderedUnassigned.length;
+  }
+
+  createAccount({
+    name,
+    apiKey,
+    studioApiKey = "",
+    baseURL = DEFAULT_BASE_URL,
+    outboundIp = "",
+    enabled = true,
+    priority = 100,
+  }) {
     const cleanKey = String(apiKey ?? "").trim();
     if (!cleanKey || !LEGAL_KEY.test(cleanKey)) {
       throw new Error("A valid Mistral Vibe API key is required.");
@@ -702,6 +804,14 @@ export class GatewayStore {
     }
     const cleanName = String(name ?? "").trim() || `Account ${maskSecret(cleanKey)}`;
     const cleanBase = String(baseURL ?? DEFAULT_BASE_URL).trim().replace(/\/+$/, "") || DEFAULT_BASE_URL;
+    let cleanOutboundIp = String(outboundIp ?? "").trim();
+    if (cleanOutboundIp.length > 0) {
+      if (isIP(cleanOutboundIp) === 0) {
+        throw new Error("Outbound IP must be a valid IPv4 or IPv6 address.");
+      }
+    } else if (Array.isArray(this.config.outboundIps) && this.config.outboundIps.length > 0) {
+      cleanOutboundIp = this.pickLeastUsedOutboundIp();
+    }
     const cleanPriority = Number.isFinite(Number(priority)) ? Math.round(Number(priority)) : 100;
     const now = Date.now();
     const id = `acc_${randomUUID().slice(0, 12)}`;
@@ -709,10 +819,10 @@ export class GatewayStore {
     this.db
       .prepare(
         `INSERT INTO accounts (
-          id, name, enabled, priority, base_url,
+          id, name, enabled, priority, base_url, outbound_ip,
           api_key_enc, api_key_hint, studio_key_enc, studio_key_hint,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -720,6 +830,7 @@ export class GatewayStore {
         enabled ? 1 : 0,
         cleanPriority,
         cleanBase,
+        cleanOutboundIp,
         this.encrypt(cleanKey),
         maskSecret(cleanKey),
         cleanStudio ? this.encrypt(cleanStudio) : "",
@@ -755,6 +866,22 @@ export class GatewayStore {
     if (typeof patch.baseURL === "string" && patch.baseURL.trim().length > 0) {
       updates.push("base_url = ?");
       params.push(patch.baseURL.trim().replace(/\/+$/, ""));
+    }
+    if (typeof patch.outboundIp === "string") {
+      const cleanIp = patch.outboundIp.trim();
+      if (cleanIp.length > 0) {
+        if (isIP(cleanIp) === 0) {
+          throw new Error("Outbound IP must be a valid IPv4 or IPv6 address.");
+        }
+        updates.push("outbound_ip = ?");
+        params.push(cleanIp);
+      } else if (!Array.isArray(this.config.outboundIps) || this.config.outboundIps.length === 0) {
+        updates.push("outbound_ip = ?");
+        params.push("");
+      } else if (!existing.outbound_ip) {
+        updates.push("outbound_ip = ?");
+        params.push(this.pickLeastUsedOutboundIp());
+      }
     }
     if (typeof patch.apiKey === "string" && patch.apiKey.trim().length > 0) {
       const cleanKey = patch.apiKey.trim();
@@ -831,8 +958,41 @@ export class GatewayStore {
         now,
         id,
       );
-    this.#reloadAccountsCache();
-    this.#notifyStateChange("accounts");
+    const sec = this.accountsById.get(id);
+    const pub = this.accountsPublicById.get(id);
+    if (sec && pub) {
+      if (typeof snapshot.plan === "string") {
+        sec.plan = snapshot.plan;
+        pub.plan = snapshot.plan;
+      }
+      if (hasPayg) {
+        const paygVal = Boolean(snapshot.payg);
+        sec.payg = paygVal;
+        pub.payg = paygVal;
+      }
+      if (hasVibePayg) {
+        const vibePaygVal = Boolean(snapshot.vibePayg);
+        sec.vibePayg = vibePaygVal;
+        pub.vibePayg = vibePaygVal;
+      }
+      if (hasVibe) {
+        sec.vibe = snapshot.vibe === null ? null : { ...snapshot.vibe };
+        pub.vibe = snapshot.vibe === null ? null : { ...snapshot.vibe };
+      }
+      if (hasApiMeter) {
+        sec.apiMeter = snapshot.apiMeter === null ? null : { ...snapshot.apiMeter };
+        pub.apiMeter = snapshot.apiMeter === null ? null : { ...snapshot.apiMeter };
+      }
+      sec.budgetUpdatedAt = now;
+      pub.budgetUpdatedAt = now;
+      sec.budgetError = errorMsg;
+      pub.budgetError = errorMsg;
+      sec.updatedAt = now;
+      pub.updatedAt = now;
+    } else {
+      this.#reloadAccountsCache();
+    }
+    this.#notifyStateChange("budget");
     return this.getAccount(id);
   }
 
